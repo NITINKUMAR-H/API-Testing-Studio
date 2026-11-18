@@ -52,7 +52,7 @@
       ]
     }
   },
-  "description": "API testing workspace for VS Code and Antigravity — collections, environments, test suites, mocks, code snippets, WebSocket + SSE, local AI test generation with Ollama, AI mock responses from OpenAPI schemas, and a local MCP server with 12 tools. Everything stays on your device.",
+  "description": "API testing workspace for VS Code and Antigravity — collections, environments, test suites, mocks, code snippets, WebSocket + SSE, local AI test generation with Ollama, AI mock responses from OpenAPI schemas, breaking-change detection, and a local MCP server with 13 tools. Everything stays on your device.",
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
@@ -71,7 +71,7 @@
     "compile": "tsc -p ./",
     "package": "vsce package"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "keywords": [
     "api",
     "rest",
@@ -87,6 +87,7 @@
     "snippets",
     "curl",
     "json-schema",
+    "breaking-changes",
     "data-driven",
     "postman",
     "rest-client",

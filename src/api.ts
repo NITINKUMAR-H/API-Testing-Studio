@@ -242,6 +242,8 @@ export interface RequestTestResult {
   requestId: string; requestName: string;
   status: number | null; error?: string;
   passed: number; failed: number; details: AssertionResult[];
+  /** v0.3.2: breaking-change detection result, when the request has a saved JSON Schema. */
+  breakingChanges?: BreakingChangeResult;
 }
 
 export interface MockEndpoint {
@@ -963,4 +965,202 @@ export function parseCurlCommand(text: string): ParsedCurl {
     authType: authValue ? 'basic' : 'none',
     authValue,
   };
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.2: breaking-change detection.
+// Compare a live response against the request's saved JSON Schema (the
+// baseline) and classify every difference as breaking or non-breaking.
+//
+// Honest limit, stated here and in the README: one sample cannot prove a
+// field is always present. "Required" below means "required by the saved
+// baseline schema", not "observed in every response". Detection is only
+// as good as the baseline — a thin or stale baseline says little, and a
+// field the baseline never mentions cannot be reported as removed.
+// Numeric bounds (minimum/maximum) and patterns are NOT classified here;
+// the existing JSON Schema assertion already reports those mismatches
+// on every run, so detection sticks to shape: presence, type, and enum.
+// ---------------------------------------------------------------------------
+
+export type BreakingSeverity = 'breaking' | 'non-breaking';
+
+export interface BreakingChange {
+  /** JSON path, e.g. $.user.email or $.items[0].id. */
+  path: string;
+  kind: string;
+  severity: BreakingSeverity;
+  message: string;
+}
+
+export interface BreakingChangeResult {
+  /** True when no breaking change was found (non-breaking additions do not affect it). */
+  compatible: boolean;
+  breaking: BreakingChange[];
+  nonBreaking: BreakingChange[];
+}
+
+const SCHEMA_INFER_MAX_DEPTH = 10;
+const SCHEMA_INFER_MAX_PROPS = 50;
+const MAX_BREAKING_CHANGES = 50;
+
+/**
+ * Infer a minimal JSON Schema from a parsed JSON value. Objects become
+ * {type:'object', properties:{...}, required:[keys actually present]},
+ * arrays take the schema of their first element (or {} when empty),
+ * primitives become string/number/integer/boolean/null. Recursion depth
+ * and object width are capped so a huge response cannot blow up; beyond
+ * the cap, objects collapse to {type:'object'} with no properties.
+ * Never throws — on weird input it returns a permissive schema.
+ */
+export function inferSchemaFromValue(value: unknown, depth = 0): Record<string, unknown> {
+  try {
+    if (depth > SCHEMA_INFER_MAX_DEPTH) { return {}; }
+    if (value === null) { return { type: 'null' }; }
+    if (Array.isArray(value)) {
+      if (value.length === 0) { return { type: 'array', items: {} }; }
+      return { type: 'array', items: inferSchemaFromValue(value[0], depth + 1) };
+    }
+    switch (typeof value) {
+      case 'string': return { type: 'string' };
+      case 'boolean': return { type: 'boolean' };
+      case 'number': return { type: Number.isInteger(value) ? 'integer' : 'number' };
+      case 'object': {
+        if (depth >= SCHEMA_INFER_MAX_DEPTH) { return { type: 'object' }; }
+        const keys = Object.keys(value as Record<string, unknown>).slice(0, SCHEMA_INFER_MAX_PROPS);
+        const properties: Record<string, unknown> = {};
+        for (const key of keys) {
+          properties[key] = inferSchemaFromValue((value as Record<string, unknown>)[key], depth + 1);
+        }
+        return { type: 'object', properties, required: keys };
+      }
+      default: return {};
+    }
+  } catch { return {}; }
+}
+
+/** Count the properties an inferred schema captured, recursively. */
+export function countSchemaProperties(schema: unknown): number {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) { return 0; }
+  const s = schema as Record<string, unknown>;
+  let count = 0;
+  const props = s.properties;
+  if (props && typeof props === 'object' && !Array.isArray(props)) {
+    for (const sub of Object.values(props as Record<string, unknown>)) {
+      count += 1 + countSchemaProperties(sub);
+    }
+  }
+  if (s.items && typeof s.items === 'object') { count += countSchemaProperties(s.items); }
+  return count;
+}
+
+function pushChange(list: BreakingChange[], path: string, kind: string, severity: BreakingSeverity, message: string): void {
+  if (list.length < MAX_BREAKING_CHANGES) { list.push({ path, kind, severity, message }); }
+}
+
+function compareValue(
+  schema: Record<string, unknown>, value: unknown, path: string,
+  breaking: BreakingChange[], nonBreaking: BreakingChange[],
+): void {
+  // Type: an integer is a number, but a number is not an integer; null
+  // only matches when the baseline already allows it.
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? (schema.type as string[]) : [schema.type as string];
+    if (!types.some((t) => typeMatches(value, t))) {
+      pushChange(breaking, path, 'type-changed', 'breaking',
+        `${path}: type changed — the saved schema expects ${types.join(' or ')}, but the response has ${schemaTypeOf(value)}.`);
+      return; // Deeper checks would be misleading on the wrong type.
+    }
+  }
+  // Enum: a live value outside the saved enum can no longer happen.
+  if (Array.isArray(schema.enum)) {
+    const inEnum = (schema.enum as unknown[]).some((v) => JSON.stringify(v) === JSON.stringify(value));
+    if (!inEnum) {
+      pushChange(breaking, path, 'enum-value', 'breaking',
+        `${path}: value ${JSON.stringify(value)} is not one of the saved enum values ${JSON.stringify(schema.enum)}.`);
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+    for (const key of required) {
+      if (!(key in obj) || obj[key] === undefined) {
+        pushChange(breaking, `${path}.${key}`, 'missing-required', 'breaking',
+          `${path}.${key}: required by the saved schema, but missing from the response.`);
+      }
+    }
+    const props = (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties))
+      ? (schema.properties as Record<string, unknown>) : {};
+    for (const [key, sub] of Object.entries(props)) {
+      if (key in obj && obj[key] !== undefined && sub && typeof sub === 'object' && !Array.isArray(sub)) {
+        compareValue(sub as Record<string, unknown>, obj[key], `${path}.${key}`, breaking, nonBreaking);
+      }
+    }
+    for (const key of Object.keys(obj)) {
+      if (!(key in props)) {
+        if (schema.additionalProperties === false) {
+          pushChange(breaking, `${path}.${key}`, 'new-property-forbidden', 'breaking',
+            `${path}.${key}: new property, but the saved schema forbids additional properties.`);
+        } else {
+          pushChange(nonBreaking, `${path}.${key}`, 'new-property', 'non-breaking',
+            `${path}.${key}: new property not mentioned in the saved schema.`);
+        }
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+      // Check the first few items only: enough to catch a shape break
+      // without re-walking a thousand-element array.
+      const limit = Math.min(value.length, 10);
+      for (let i = 0; i < limit; i++) {
+        compareValue(schema.items as Record<string, unknown>, value[i], `${path}[${i}]`, breaking, nonBreaking);
+      }
+    }
+  }
+}
+
+/**
+ * Compare a baseline schema against a live response body. `body` may be
+ * an already-parsed JSON value or a raw string (parsed here). `baselineSchema`
+ * may likewise be a parsed schema or its JSON text. Never throws:
+ * a non-JSON body is one breaking change (kind 'non-json'), and an
+ * unparseable or non-object baseline is one breaking change (kind
+ * 'invalid-schema') saying the check could not run.
+ */
+export function detectBreakingChanges(baselineSchema: unknown, body: unknown): BreakingChangeResult {
+  const breaking: BreakingChange[] = [];
+  const nonBreaking: BreakingChange[] = [];
+  let value: unknown = body;
+  if (typeof body === 'string') {
+    try { value = JSON.parse(body); }
+    catch {
+      pushChange(breaking, '$', 'non-json', 'breaking', 'Response is not JSON, so it cannot be checked against the saved schema.');
+      return { compatible: false, breaking, nonBreaking };
+    }
+  }
+  let schema: unknown = baselineSchema;
+  if (typeof baselineSchema === 'string') {
+    try { schema = JSON.parse(baselineSchema); }
+    catch {
+      pushChange(breaking, '$', 'invalid-schema', 'breaking', 'The saved JSON Schema is not valid JSON, so breaking changes cannot be checked.');
+      return { compatible: false, breaking, nonBreaking };
+    }
+  }
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    pushChange(breaking, '$', 'invalid-schema', 'breaking', 'The saved JSON Schema is not a JSON Schema object, so breaking changes cannot be checked.');
+    return { compatible: false, breaking, nonBreaking };
+  }
+  compareValue(schema as Record<string, unknown>, value, '$', breaking, nonBreaking);
+  return { compatible: breaking.length === 0, breaking, nonBreaking };
+}
+
+/**
+ * Run breaking-change detection for a response body (text) against a
+ * saved schema (text). Returns null when no schema is saved — nothing
+ * to check, and the caller shows nothing rather than a false alarm.
+ */
+export function checkBreakingChangesAgainstSchema(bodyText: string, schemaText: string | undefined): BreakingChangeResult | null {
+  if (!schemaText || !schemaText.trim()) { return null; }
+  return detectBreakingChanges(schemaText, bodyText);
 }

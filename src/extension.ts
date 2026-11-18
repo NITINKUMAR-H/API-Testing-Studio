@@ -3,11 +3,12 @@ import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-  ApiCollection, ApiRequest, Assertion, Environment, HistoryEntry, HttpResult,
+  ApiCollection, ApiRequest, Assertion, BreakingChangeResult, Environment, HistoryEntry, HttpResult,
   MockEndpoint, RequestTestResult, SseParser, TestSuite, buildFinalUrl,
-  buildHeaders, evaluateAssertions, evaluateJsonSchemaAssertion, findMock,
+  buildHeaders, checkBreakingChangesAgainstSchema, countSchemaProperties,
+  evaluateAssertions, evaluateJsonSchemaAssertion, findMock,
   generateAssertionsFromResponse,
-  generateCollectionDocs, generateSnippet, newId, parseCurlCommand,
+  generateCollectionDocs, generateSnippet, inferSchemaFromValue, newId, parseCurlCommand,
   parseDataRows, parseHeaders, parseImportedCollections, prettyPrint,
   redactHeaders, seedCollections, seedEnvironments, sendHttp, substituteVariables,
   validateResponseAgainstSchema,
@@ -118,6 +119,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     this.lastResponses.set(id, entry);
   }
 
+  // v0.3.2: breaking-change detection. Only runs when the request has a
+  // saved JSON Schema; otherwise returns null and the sidebar shows
+  // nothing — no noise, no false alarm.
+  private breakingCheckFor(req: ApiRequest, result: HttpResult): BreakingChangeResult | null {
+    return checkBreakingChangesAgainstSchema(result.bodyText, req.jsonSchema);
+  }
+
   private static validMethod(m: string): ApiRequest['method'] {
     const upper = m.toUpperCase();
     return (['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const).includes(upper as ApiRequest['method'])
@@ -180,7 +188,10 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       });
       this.trimHistory();
       await this.save();
-      this.view?.webview.postMessage({ type: 'response', result, prettyBody: prettyPrint(result.bodyText) });
+      // v0.3.2: breaking-change detection on the saved request's schema.
+      const saved = storeAsId ? this.findRequest(storeAsId) : undefined;
+      const breaking = saved ? this.breakingCheckFor(saved, result) : null;
+      this.view?.webview.postMessage({ type: 'response', result, prettyBody: prettyPrint(result.bodyText), breaking });
       this.postState();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -227,7 +238,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // data-driven run substitute one row's values per run; runLabel names
   // the recorded run (e.g. "Smoke — row 2"). A request's attached JSON
   // Schema, when set, is checked as an extra assertion on every run.
-  private async runSuiteInternal(suite: TestSuite, extraVars: Record<string, string> = {}, runLabel?: string): Promise<{ suiteName: string; passed: number; failed: number; results: RequestTestResult[] }> {
+  // v0.3.2: the same schema also drives breaking-change detection, stored
+  // on each per-request result and counted in the returned summary.
+  private async runSuiteInternal(suite: TestSuite, extraVars: Record<string, string> = {}, runLabel?: string): Promise<{ suiteName: string; passed: number; failed: number; breakingRequests: number; results: RequestTestResult[] }> {
     const results: RequestTestResult[] = [];
     for (const reqId of suite.requestIds) {
       const req = this.findRequest(reqId);
@@ -239,21 +252,24 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const details = evaluateAssertions(outcome.result, req.assertions || []);
         const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, req.jsonSchema);
         if (schemaDetail) { details.push(schemaDetail); }
+        const breaking = this.breakingCheckFor(req, outcome.result);
         results.push({
           requestId: req.id, requestName: req.name, status: outcome.result.status,
           passed: details.filter((d) => d.passed).length, failed: details.filter((d) => !d.passed).length, details,
+          breakingChanges: breaking ?? undefined,
         });
       }
     }
     const passed = results.reduce((n, r) => n + r.passed, 0);
     const failed = results.reduce((n, r) => n + r.failed, 0);
+    const breakingRequests = results.filter((r) => r.breakingChanges && !r.breakingChanges.compatible).length;
     this.state.testRuns.unshift({
       id: newId('run'), suiteName: runLabel || suite.name, executedAt: new Date().toISOString(), passed, failed, results,
     });
     this.state.testRuns = this.state.testRuns.slice(0, 20);
     await this.save();
     this.postState();
-    return { suiteName: runLabel || suite.name, passed, failed, results };
+    return { suiteName: runLabel || suite.name, passed, failed, breakingRequests, results };
   }
 
   private findRequest(id: string): ApiRequest | undefined {
@@ -325,12 +341,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // MCP context: live local state only. Tool results never include secrets:
   // list tools return ids/names/methods/URLs, and send uses the keychain
   // token exactly as a manual Send would — the tool output is status + body.
-  // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras). The AI
+  // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
+  // v0.3.2 breaking-change check: 13 in total. The AI
   // tools call the same local Ollama helpers as the sidebar; when Ollama
   // is down they fall back to the rule-based versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.1',
+      version: '0.3.2',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -490,6 +507,21 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const col = this.findCollection(collectionId);
         if (!col) { return { error: 'Unknown collection — pass a collection id or name' }; }
         return { text: generateCollectionDocs(col) };
+      },
+      // v0.3.2: send the request, then compare the live response against
+      // its saved JSON Schema. No schema → say so and suggest saving a
+      // baseline; a baseline is never invented.
+      checkBreakingChanges: async (requestId) => {
+        const req = this.findRequest(requestId);
+        if (!req) { return { error: 'No saved request with that id' }; }
+        if (!req.jsonSchema || !req.jsonSchema.trim()) {
+          return { error: 'No JSON Schema saved on this request — save a baseline first. In the sidebar, send the request, then press "Save current response as baseline" under Assertions, or paste a JSON Schema in the JSON Schema box.' };
+        }
+        const outcome = await this.executeRequest(req);
+        if ('error' in outcome) { return { error: `The request could not be sent: ${outcome.error}` }; }
+        const checked = checkBreakingChangesAgainstSchema(outcome.result.bodyText, req.jsonSchema);
+        if (!checked) { return { error: 'No JSON Schema saved on this request.' }; }
+        return { compatible: checked.compatible, breaking: checked.breaking, nonBreaking: checked.nonBreaking };
       },
     };
   }
@@ -673,9 +705,11 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           const details = evaluateAssertions(outcome.result, (request as ApiRequest & { assertions?: Assertion[] }).assertions || []);
           const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, request.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
+          const breaking = this.breakingCheckFor(request, outcome.result);
           this.view?.webview.postMessage({
             type: 'testResult', requestName: request.name,
             passed: details.filter((d) => d.passed).length, failed: details.filter((d) => !d.passed).length, details,
+            breaking,
           });
         }
         break;
@@ -699,6 +733,32 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         this.view?.webview.postMessage({ type: 'schemaResult', ok: true, valid: checked.valid, errors: checked.errors, parseError: checked.parseError });
         break;
       }
+      // --- v0.3.2: save the last response as the breaking-change baseline.
+      // Infers a schema from the response and saves it on the request; the
+      // schema text is also sent back so the sidebar box shows it. A
+      // non-JSON response or no response at all gets a clear message
+      // instead of an empty schema.
+      case 'saveBaseline': {
+        const result = msg.result as HttpResult | undefined;
+        if (!result) {
+          this.view?.webview.postMessage({ type: 'baselineResult', ok: false, error: 'No response yet — send the request first, then save its response as the baseline.' });
+          break;
+        }
+        let parsed: unknown;
+        try { parsed = JSON.parse(result.bodyText); } catch {
+          this.view?.webview.postMessage({ type: 'baselineResult', ok: false, error: 'The last response is not JSON, so no baseline schema can be inferred from it.' });
+          break;
+        }
+        const schema = inferSchemaFromValue(parsed);
+        const schemaText = JSON.stringify(schema, null, 2);
+        const propertyCount = countSchemaProperties(schema);
+        if (request?.id) {
+          const existing = this.findRequest(request.id);
+          if (existing) { existing.jsonSchema = schemaText; await this.save(); this.postState(); }
+        }
+        this.view?.webview.postMessage({ type: 'baselineResult', ok: true, schema: schemaText, propertyCount });
+        break;
+      }
       case 'runDataDriven': {
         const suite = this.state.suites.find((s) => s.id === msg.suiteId);
         if (!suite) {
@@ -712,12 +772,17 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           this.view?.webview.postMessage({ type: 'dataDrivenResult', ok: false, error: err instanceof Error ? err.message : String(err) });
           break;
         }
-        const perRow: Array<{ rowIndex: number; row: Record<string, string>; passed: number; failed: number; results: Array<{ requestName: string; status: number | null; passed: number; failed: number; error?: string }> }> = [];
+        const perRow: Array<{ rowIndex: number; row: Record<string, string>; passed: number; failed: number; breakingRequests: number; results: Array<{ requestName: string; status: number | null; passed: number; failed: number; breaking: number; nonBreaking: number; error?: string }> }> = [];
         for (let i = 0; i < rows.length; i++) {
           const summary = await this.runSuiteInternal(suite, rows[i], `${suite.name} — row ${i + 1}`);
           perRow.push({
             rowIndex: i + 1, row: rows[i], passed: summary.passed, failed: summary.failed,
-            results: summary.results.map((r) => ({ requestName: r.requestName, status: r.status, passed: r.passed, failed: r.failed, error: r.error })),
+            breakingRequests: summary.breakingRequests,
+            results: summary.results.map((r) => ({
+              requestName: r.requestName, status: r.status, passed: r.passed, failed: r.failed, error: r.error,
+              breaking: r.breakingChanges ? r.breakingChanges.breaking.length : 0,
+              nonBreaking: r.breakingChanges ? r.breakingChanges.nonBreaking.length : 0,
+            })),
           });
         }
         this.view?.webview.postMessage({

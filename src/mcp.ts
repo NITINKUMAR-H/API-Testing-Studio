@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.0.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.2.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -8,11 +8,12 @@
 // the tools honest about saved collections.
 //
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
-// the 2 earlier extras (list requests, send one-off request): 12 in total.
+// the 2 earlier extras (list requests, send one-off request) and the v0.3.2
+// breaking-change check: 13 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
-import { Assertion } from './api';
+import { Assertion, BreakingChange } from './api';
 
 export interface McpSendResult {
   status?: number; statusText?: string; bodyText?: string; error?: string;
@@ -45,6 +46,12 @@ export interface McpSuiteRun {
   results: Array<{ requestName: string; status: number | null; passed: number; failed: number; error?: string }>;
 }
 
+export interface McpBreakingResult {
+  compatible: boolean;
+  breaking: BreakingChange[];
+  nonBreaking: BreakingChange[];
+}
+
 export interface McpContext {
   version: string;
   listCollections(): McpCollectionSummary[];
@@ -59,6 +66,7 @@ export interface McpContext {
   runSuite(nameOrId: string): Promise<McpSuiteRun | { error: string }>;
   explainFailure(requestId: string): Promise<{ source: 'ai' | 'rule-based'; text: string } | { error: string }>;
   generateDocs(collectionId: string): { text: string } | { error: string };
+  checkBreakingChanges(requestId: string): Promise<McpBreakingResult | { error: string }>;
 }
 
 const TOOLS = [
@@ -144,6 +152,11 @@ const TOOLS = [
     name: 'apidiya_generate_docs',
     description: 'Generate Markdown documentation for a collection (by collection id or name): requests, methods, URLs, auth type. Returns the Markdown as text. No secrets are included.',
     inputSchema: { type: 'object', properties: { collectionId: { type: 'string' } }, required: ['collectionId'] },
+  },
+  {
+    name: 'apidiya_check_breaking_changes',
+    description: 'Check whether a saved request\'s live API has broken its contract: sends the request, then compares the response against the request\'s saved JSON Schema. Returns compatible (true/false), breaking changes (missing required fields, type changes, values outside the saved enum, non-JSON responses) and non-breaking additions (new optional properties). If the request has no saved schema it says so and suggests saving a baseline first — it never invents one.',
+    inputSchema: { type: 'object', properties: { requestId: { type: 'string' } }, required: ['requestId'] },
   },
 ];
 
@@ -272,6 +285,20 @@ export async function handleMcpMessage(
           const r = ctx.generateDocs(String(args.collectionId || ''));
           if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
           return respond(textResult(r.text));
+        }
+        if (name === 'apidiya_check_breaking_changes') {
+          const r = await ctx.checkBreakingChanges(String(args.requestId || ''));
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          const lines = [
+            r.compatible
+              ? 'No breaking changes — the live response matches the saved schema.'
+              : `Breaking changes: ${r.breaking.length}.`,
+            ...r.breaking.map((c) => `- [breaking] ${c.path}: ${c.message}`),
+            ...(r.nonBreaking.length
+              ? [`Non-breaking additions: ${r.nonBreaking.length}.`, ...r.nonBreaking.map((c) => `- [non-breaking] ${c.path}: ${c.message}`)]
+              : []),
+          ];
+          return respond(textResult(lines.join('\n')));
         }
         return fail(-32602, `Unknown tool: ${name}`);
       }

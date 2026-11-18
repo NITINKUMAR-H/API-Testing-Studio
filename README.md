@@ -6,8 +6,8 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.1-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
-[![Downloads](https://img.shields.io/badge/Downloads-596-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.2-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Downloads](https://img.shields.io/badge/Downloads-1398-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
 [⬇️ Install](#-install-in-vs-code-or-antigravity) •
@@ -24,8 +24,8 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.1 |
-| **Downloads** | 596 on Open VSX (6 Nov 2026) |
+| **Version** | 0.3.2 |
+| **Downloads** | 1398 on Open VSX (18 Nov 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
 | **Formerly** | API Testing Studio — same extension, new name; existing installs update normally |
@@ -38,14 +38,22 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.1.vsix / apidiya-antigravity-0.3.1.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.2.vsix / apidiya-antigravity-0.3.2.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### Latest: AI mock responses from an OpenAPI schema (v0.3.1)
+### Latest: Breaking-change detection (v0.3.2)
+
+- **Breaking-change detection:** when a request has a saved JSON Schema (pasted by hand, or captured from the 2xx response on OpenAPI import), ApiDiya checks the live response against it after every send and every test run — and says plainly whether the API broke its contract. **Breaking:** a required field is missing, a field's type changed (integer → string, string → null, object → array), a value falls outside the saved enum, or the response is not JSON at all. **Non-breaking:** a new optional property appears, or new optional fields appear inside array items. A request with no saved schema gets no check and no noise.
+- **Save current response as baseline:** one button under the JSON Schema box infers a schema from the last response and saves it as the request's JSON Schema, reporting how many properties it captured. No last response, or a non-JSON response, gets a clear message instead of an empty schema.
+- **Suite runs report it too:** the suite summary line says how many requests had breaking changes, each per-request result carries its counts, and data-driven runs report breaking requests per row. Recent test runs keep the detection result with the run.
+- **MCP — 13 tools:** `apidiya_check_breaking_changes` sends a saved request and returns compatible / breaking / non-breaking. If the request has no saved schema it says so and suggests saving a baseline first — it never invents one. Tool results never include secrets.
+- **Honest limit:** detection is only as good as the saved baseline. One sample cannot prove a field is always present — "required" means required by the saved schema, not observed in every response. A thin or stale baseline says little, and a field the baseline never mentions cannot be reported as removed. Numeric bounds (minimum/maximum) and patterns are left to the JSON Schema assertion, which already reports them.
+
+### AI mock responses from an OpenAPI schema (v0.3.1)
 
 - **AI mock responses:** "Generate with AI" on any mock in the Mock server section — or the `ApiDiya: Generate mock response with AI` command from the Command Palette — asks your local Ollama server for a realistic response body for that endpoint and saves it as the mock's response. The schema comes from the endpoint's saved request: importing an OpenAPI 3 spec now captures the 2xx response's `application/json` schema onto each request (local `#/components/schemas/*` refs resolved inline), or you can paste a JSON Schema on the request by hand. The generated body is validated against the schema before it is saved — a body that does not fit is reported with its mismatches and never stored as a broken mock. No schema, an unparseable schema, or Ollama being down each get one clear message instead of generated garbage or an error popup storm. Fully local only: the only network call is to your configured Ollama URL, no cloud, no keys, and no auth token is ever put in a prompt.
 
@@ -121,7 +129,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.1.vsix / apidiya-antigravity-0.3.1.vsix`.
+The packaged file is `apidiya-vscode-0.3.2.vsix / apidiya-antigravity-0.3.2.vsix`.
 
 ---
 
