@@ -325,20 +325,66 @@ export function evaluateAssertions(result: HttpResult, assertions: Assertion[]):
   return assertions.map((a) => evaluateAssertion(result, a));
 }
 
-/** Build starter assertions from a real response: status + primitive top-level JSON fields (max 5). */
-export function generateAssertionsFromResponse(result: HttpResult): Assertion[] {
+// --- v0.3.3: smart assertions ------------------------------------------------
+// Walk the whole response body (nested objects via dot paths, array items
+// via [i] indices, max depth 4) and emit ONLY assertion kinds the
+// evaluator can actually check: status equals, jsonEquals for primitives
+// at any depth, headerEquals for content-type when present, and
+// bodyContains for one distinctive string. Nulls are skipped, values
+// whose string form is over 200 characters are skipped, and duplicate
+// paths are never emitted. Total is capped at 15 assertions. Every
+// assertion emitted here passes against the same response it was
+// generated from: expected values are taken straight from the response
+// (via asText, exactly as the evaluator compares them), and strings
+// whose JSON escaping would change them in the raw body text are
+// skipped, so a bodyContains value is always literally present.
+
+const SMART_ASSERTION_CAP = 15;
+const SMART_ASSERTION_MAX_DEPTH = 4;
+
+export function generateSmartAssertions(result: HttpResult): Assertion[] {
   const out: Assertion[] = [{ id: newId('as'), kind: 'status', expected: String(result.status) }];
+  const contentType = result.headers.find((h) => h.key.toLowerCase() === 'content-type');
+  if (contentType && out.length < SMART_ASSERTION_CAP) {
+    out.push({ id: newId('as'), kind: 'headerEquals', headerName: 'content-type', expected: contentType.value });
+  }
+  let bodyContains: string | undefined;
   try {
-    const parsed = JSON.parse(result.bodyText) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const key of Object.keys(parsed).slice(0, 5)) {
-        const value = parsed[key];
-        if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-          out.push({ id: newId('as'), kind: 'jsonEquals', path: key, expected: asText(value) });
+    const parsed = JSON.parse(result.bodyText);
+    const seen = new Set<string>();
+    const walk = (value: unknown, path: string, depth: number): void => {
+      if (out.length >= SMART_ASSERTION_CAP) { return; }
+      if (value === null || value === undefined) { return; }
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        const text = asText(value);
+        if (text.length > 200) { return; }
+        if (typeof value === 'string' && JSON.stringify(value) !== `"${value}"`) { return; }
+        if (seen.has(path)) { return; }
+        seen.add(path);
+        out.push({ id: newId('as'), kind: 'jsonEquals', path, expected: text });
+        if (bodyContains === undefined && typeof value === 'string' && value.length >= 4) {
+          bodyContains = value;
+        }
+        return;
+      }
+      if (Array.isArray(value)) {
+        if (depth >= SMART_ASSERTION_MAX_DEPTH || value.length === 0) { return; }
+        walk(value[0], `${path}[0]`, depth + 1);
+        return;
+      }
+      if (typeof value === 'object') {
+        if (depth >= SMART_ASSERTION_MAX_DEPTH) { return; }
+        for (const [key, sub] of Object.entries(value as Record<string, unknown>)) {
+          if (out.length >= SMART_ASSERTION_CAP) { return; }
+          walk(sub, path ? `${path}.${key}` : key, depth + 1);
         }
       }
-    }
-  } catch { /* non-JSON body: status assertion alone is still useful */ }
+    };
+    if (parsed && typeof parsed === 'object') { walk(parsed, '', 0); }
+  } catch { /* non-JSON body: status (+content-type) assertions alone are still useful */ }
+  if (bodyContains !== undefined && out.length < SMART_ASSERTION_CAP) {
+    out.push({ id: newId('as'), kind: 'bodyContains', expected: bodyContains });
+  }
   return out;
 }
 
@@ -1163,4 +1209,228 @@ export function detectBreakingChanges(baselineSchema: unknown, body: unknown): B
 export function checkBreakingChangesAgainstSchema(bodyText: string, schemaText: string | undefined): BreakingChangeResult | null {
   if (!schemaText || !schemaText.trim()) { return null; }
   return detectBreakingChanges(schemaText, bodyText);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.3: regression tests, test-report export, OpenAPI export.
+// A regression test is a snapshot of a request that failed once: the
+// request as it was sent (method, URL, headers, body, auth TYPE —
+// never the secret value), the assertions it carried, and a short
+// failure summary. Running one re-sends the snapshot, never the live
+// edited request, and reports whether it is fixed or still failing.
+// Exports are generated from saved data: a Markdown test report from a
+// recorded run, and an OpenAPI 3 document from a collection. Neither
+// ever includes a secret: no auth values, no secret header values, and
+// assertion messages in a report are rendered without live values, so
+// a token that happened to be in a response can never leak into a file
+// the user shares.
+// ---------------------------------------------------------------------------
+
+export interface RegressionTest {
+  id: string;
+  requestName: string;
+  method: HttpMethod;
+  url: string;
+  headersText: string;
+  queryText: string;
+  body: string;
+  authType: 'none' | 'bearer' | 'apiKey' | 'basic';
+  authKeyName: string;
+  assertions: Assertion[];
+  jsonSchema?: string;
+  /** Id of the original saved request, when the snapshot came from one. Used only to re-read its keychain secret at run time. */
+  originalRequestId?: string;
+  failedAt: string;
+  summary: string;
+}
+
+/** One short line describing a failure: status/error plus the first failed assertions. Capped at 200 characters. */
+export function summariseTestFailure(result: HttpResult | null, error: string | undefined, details: AssertionResult[]): string {
+  let summary: string;
+  if (error) {
+    summary = `Send failed: ${error}`;
+  } else if (result) {
+    const failed = details.filter((d) => !d.passed);
+    summary = failed.length > 0
+      ? `HTTP ${result.status} ${result.statusText} — ${failed.slice(0, 2).map((d) => d.message).join('; ')}`
+      : `HTTP ${result.status} ${result.statusText}`;
+  } else {
+    summary = 'Test failed';
+  }
+  return summary.length > 200 ? summary.slice(0, 197) + '…' : summary;
+}
+
+/**
+ * Build a regression-test snapshot from a failed request. The auth
+ * VALUE is never copied — only the auth type, so a re-run can re-read
+ * the keychain secret for the original request id.
+ */
+export function buildRegressionEntry(
+  request: ApiRequest, result: HttpResult | null, error: string | undefined, details: AssertionResult[],
+): RegressionTest {
+  return {
+    id: newId('reg'),
+    requestName: request.name || 'Untitled Request',
+    method: request.method,
+    url: request.url,
+    headersText: request.headersText || '',
+    queryText: request.queryText || '',
+    body: request.body || '',
+    authType: request.authType,
+    authKeyName: request.authKeyName || 'X-API-Key',
+    assertions: (request.assertions || []).map((a) => ({ ...a })),
+    jsonSchema: request.jsonSchema,
+    originalRequestId: request.id && !request.id.startsWith('tmp') ? request.id : undefined,
+    failedAt: new Date().toISOString(),
+    summary: summariseTestFailure(result, error, details),
+  };
+}
+
+export interface RegressionRunOutcome { fixed: boolean; passed: number; failed: number; details: AssertionResult[]; }
+
+/**
+ * Evaluate a regression snapshot's assertions (+ its saved JSON Schema,
+ * when set) against a fresh response. Fixed means every assertion
+ * passes; a snapshot with no assertions is fixed when the request
+ * itself now succeeds, because the original failure was the send.
+ */
+export function evaluateRegressionSnapshot(snapshot: RegressionTest, result: HttpResult): RegressionRunOutcome {
+  const details = evaluateAssertions(result, snapshot.assertions || []);
+  const schemaDetail = evaluateJsonSchemaAssertion(result, snapshot.jsonSchema);
+  if (schemaDetail) { details.push(schemaDetail); }
+  const passed = details.filter((d) => d.passed).length;
+  // A snapshot with no assertions is fixed only when the request itself
+  // now succeeds — [].every() is true on its own, so a 500 with no
+  // assertions must not count as fixed.
+  const success = result.status < 400;
+  return { fixed: success && details.every((d) => d.passed), passed, failed: details.length - passed, details };
+}
+
+// --- Test-report export --------------------------------------------------
+// One assertion message rendered without live values, so a report never
+// carries a secret that happened to be in a response. Status, time and
+// body-contains messages carry no values at all; schema messages carry
+// only mismatch descriptions (paths and expected types).
+
+function reportAssertionLine(d: AssertionResult): string {
+  const mark = d.passed ? '✓' : '✗';
+  if (d.assertion.kind === 'headerEquals' || d.assertion.kind === 'headerContains') {
+    return `- ${mark} header '${d.assertion.headerName || ''}' check ${d.passed ? 'passed' : 'failed'}`;
+  }
+  if (d.assertion.kind === 'jsonEquals' || d.assertion.kind === 'jsonContains') {
+    return `- ${mark} JSON ${d.assertion.path || ''} ${d.assertion.kind === 'jsonEquals' ? 'equals' : 'contains'} '${d.assertion.expected}' — ${d.passed ? 'passed' : 'failed'}`;
+  }
+  return `- ${mark} ${d.message}`;
+}
+
+export interface TestRun {
+  id: string; suiteName: string; executedAt: string;
+  passed: number; failed: number; results: RequestTestResult[];
+}
+
+/** Render a recorded test run as Markdown. Never includes secrets (see reportAssertionLine). */
+export function exportTestReportMarkdown(run: TestRun): string {
+  const lines = [
+    `# ApiDiya test report — ${run.suiteName}`,
+    '',
+    `Run: ${run.executedAt}`,
+    `Result: ${run.passed} passed, ${run.failed} failed`,
+    '',
+  ];
+  if (run.results.length === 0) {
+    lines.push('_No requests in this run._');
+    return lines.join('\n');
+  }
+  for (const r of run.results) {
+    const status = r.error ? `error: ${r.error}` : `HTTP ${r.status ?? '?'}`;
+    lines.push(`## ${r.requestName} — ${r.passed} passed, ${r.failed} failed (${status})`);
+    for (const d of r.details) { lines.push(reportAssertionLine(d)); }
+    if (r.breakingChanges) {
+      lines.push(`- Breaking changes: ${r.breakingChanges.breaking.length} breaking, ${r.breakingChanges.nonBreaking.length} non-breaking`);
+      for (const c of r.breakingChanges.breaking) {
+        lines.push(`  - [breaking] ${c.path}: ${c.message}`);
+      }
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+// --- OpenAPI export --------------------------------------------------------
+// Build an OpenAPI 3 document from a collection. Paths come from request
+// URLs with {{baseUrl}} (or any origin) stripped; query params become
+// query parameters; {id} segments in a path become path parameters; a
+// saved JSON body becomes a requestBody with its schema inferred and the
+// body as the example. No auth and no headers are exported at all, so
+// no secret can leak. lastStatuses (request id → last observed status,
+// when known) adds that status as an extra response next to the generic
+// 200. This is generated from saved requests, not a full spec round-trip:
+// it does not reproduce the original spec's descriptions, servers, or
+// security schemes.
+
+function openApiPathOf(url: string): string {
+  let s = url.replace(/^\{\{[^}]+\}\}/, '').replace(/^https?:\/\/[^/]+/i, '');
+  const q = s.indexOf('?');
+  if (q >= 0) { s = s.slice(0, q); }
+  if (!s.startsWith('/')) { s = `/${s}`; }
+  if (s.length > 1 && s.endsWith('/')) { s = s.slice(0, -1); }
+  return s || '/';
+}
+
+/** Build an OpenAPI 3.0.3 JSON document (as pretty text) from one collection. */
+export function exportCollectionOpenApi(collection: ApiCollection, lastStatuses?: Record<string, number>): string {
+  const paths: Record<string, Record<string, unknown>> = {};
+  for (const r of collection.requests) {
+    const path = openApiPathOf(r.url);
+    const parameters: Array<Record<string, unknown>> = [];
+    for (const m of path.matchAll(/\{([^}]+)\}/g)) {
+      parameters.push({ name: m[1], in: 'path', required: true, schema: { type: 'string' } });
+    }
+    for (const p of parseQueryParams(r.queryText)) {
+      parameters.push({ name: p.key, in: 'query', schema: { type: 'string' } });
+    }
+    // Query parameters written straight into the URL (e.g. /users?page=2)
+    // count too — they are real parameters of the request, not just the
+    // ones in the query-text box.
+    const qAt = r.url.indexOf('?');
+    if (qAt >= 0) {
+      for (const [key] of new URLSearchParams(r.url.slice(qAt + 1))) {
+        if (!parameters.some((p) => p.name === key)) {
+          parameters.push({ name: key, in: 'query', schema: { type: 'string' } });
+        }
+      }
+    }
+    const responses: Record<string, unknown> = { '200': { description: 'OK' } };
+    const last = lastStatuses?.[r.id];
+    if (typeof last === 'number' && last !== 200) {
+      responses[String(last)] = { description: 'Last observed status' };
+    }
+    const op: Record<string, unknown> = {
+      summary: r.name,
+      responses,
+    };
+    if (parameters.length > 0) { op.parameters = parameters; }
+    if (r.body.trim()) {
+      try {
+        const parsedBody = JSON.parse(r.body);
+        op.requestBody = {
+          content: {
+            'application/json': {
+              schema: inferSchemaFromValue(parsedBody),
+              example: parsedBody,
+            },
+          },
+        };
+      } catch {
+        op.requestBody = { content: { 'text/plain': { example: r.body } } };
+      }
+    }
+    if (!paths[path]) { paths[path] = {}; }
+    paths[path][r.method.toLowerCase()] = op;
+  }
+  return JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: collection.name, version: '1.0.0' },
+    paths,
+  }, null, 2);
 }

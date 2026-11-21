@@ -4,13 +4,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ApiCollection, ApiRequest, Assertion, BreakingChangeResult, Environment, HistoryEntry, HttpResult,
-  MockEndpoint, RequestTestResult, SseParser, TestSuite, buildFinalUrl,
-  buildHeaders, checkBreakingChangesAgainstSchema, countSchemaProperties,
-  evaluateAssertions, evaluateJsonSchemaAssertion, findMock,
-  generateAssertionsFromResponse,
-  generateCollectionDocs, generateSnippet, inferSchemaFromValue, newId, parseCurlCommand,
-  parseDataRows, parseHeaders, parseImportedCollections, prettyPrint,
-  redactHeaders, seedCollections, seedEnvironments, sendHttp, substituteVariables,
+  MockEndpoint, RegressionTest, RequestTestResult, SseParser, TestRun, TestSuite, buildFinalUrl,
+  buildHeaders, buildRegressionEntry, checkBreakingChangesAgainstSchema, countSchemaProperties,
+  evaluateAssertions, evaluateJsonSchemaAssertion, evaluateRegressionSnapshot, exportCollectionOpenApi,
+  exportTestReportMarkdown, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet,
+  inferSchemaFromValue, newId, parseCurlCommand, parseDataRows, parseHeaders, parseImportedCollections,
+  prettyPrint, redactHeaders, seedCollections, seedEnvironments, sendHttp, substituteVariables,
   validateResponseAgainstSchema,
 } from './api';
 import {
@@ -20,11 +19,6 @@ import {
 } from './ai';
 import { McpContext, handleMcpMessage } from './mcp';
 
-interface TestRun {
-  id: string; suiteName: string; executedAt: string;
-  passed: number; failed: number; results: RequestTestResult[];
-}
-
 interface State {
   collections: ApiCollection[];
   environments: Environment[];
@@ -33,6 +27,8 @@ interface State {
   suites: TestSuite[];
   testRuns: TestRun[];
   mocks: MockEndpoint[];
+  // v0.3.3: regression tests — snapshots of requests that failed once.
+  regressionTests: RegressionTest[];
 }
 
 const MAX_HISTORY = 100;
@@ -280,6 +276,45 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     return undefined;
   }
 
+  // v0.3.3: shared failure explanation for the sidebar button and the
+  // per-failure "Explain this failure" actions. AI (local Ollama) when it
+  // answers, otherwise the labelled rule-based explanation.
+  private async explainFor(request: ApiRequest, result: HttpResult | null, error?: string): Promise<{ source: 'ai' | 'rule-based'; text: string }> {
+    const ai = await callOllama(this.aiSettings(), buildExplainPrompt(request, result, error));
+    if (ai.ok && ai.text.trim()) { return { source: 'ai', text: ai.text.trim() }; }
+    return { source: 'rule-based', text: explainFailureRuleBased(request, result, error) };
+  }
+
+  // v0.3.3: run one regression-test snapshot. The snapshot is re-sent as
+  // stored — never the live edited request — and the keychain secret for
+  // the original request id is re-read when the snapshot's auth needs it.
+  // The run result is returned, not stored as a test run: a regression
+  // re-check is not a suite run.
+  private async runRegressionTestInternal(entry: RegressionTest): Promise<{ fixed: boolean; passed: number; failed: number; error?: string; details: { passed: boolean; message: string }[] }> {
+    const snapshot: ApiRequest = {
+      id: newId('reg'), name: entry.requestName, method: entry.method, url: entry.url,
+      headersText: entry.headersText, queryText: entry.queryText,
+      authType: entry.authType, authValue: '', authKeyName: entry.authKeyName,
+      body: entry.body, collectionId: '',
+      assertions: entry.assertions.map((a) => ({ ...a })), jsonSchema: entry.jsonSchema,
+    };
+    if (entry.authType !== 'none' && entry.originalRequestId) {
+      try {
+        const secret = await this.context.secrets.get(this.secretKey(entry.originalRequestId));
+        if (secret) { snapshot.authValue = secret; }
+      } catch { /* keychain unavailable: run goes without auth */ }
+    }
+    const outcome = await this.executeRequest(snapshot);
+    if ('error' in outcome) {
+      return { fixed: false, passed: 0, failed: 0, error: outcome.error, details: [] };
+    }
+    const evaluated = evaluateRegressionSnapshot(entry, outcome.result);
+    return {
+      fixed: evaluated.fixed, passed: evaluated.passed, failed: evaluated.failed,
+      details: evaluated.details.map((d) => ({ passed: d.passed, message: d.message })),
+    };
+  }
+
   // --- v0.3.1: AI mock responses ----------------------------------------
   // A mock is tied to an endpoint by method + path. Its schema comes from
   // the saved request for that endpoint (jsonSchema, set by an OpenAPI
@@ -342,12 +377,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // list tools return ids/names/methods/URLs, and send uses the keychain
   // token exactly as a manual Send would — the tool output is status + body.
   // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
-  // v0.3.2 breaking-change check: 13 in total. The AI
+  // v0.3.2 breaking-change check (13) and the v0.3.3 report + OpenAPI
+  // exports: 15 in total. The AI
   // tools call the same local Ollama helpers as the sidebar; when Ollama
   // is down they fall back to the rule-based versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.2',
+      version: '0.3.3',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -470,14 +506,14 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           // AI answered but produced nothing usable — fall through to rule-based.
         }
         if (last?.result) {
-          const assertions = generateAssertionsFromResponse(last.result);
+          const assertions = generateSmartAssertions(last.result);
           req.assertions = assertions;
           await this.save(); this.postState();
           return {
             source: 'rule-based' as const, kept: assertions.length, dropped: 0, assertions,
             note: ai.ok
-              ? 'AI answered but produced no usable assertions, so rule-based starters were used.'
-              : `AI unavailable (${ai.error}), so rule-based starters were used.`,
+              ? 'AI answered but produced no usable assertions, so smart rule-based assertions were used.'
+              : `AI unavailable (${ai.error}), so smart rule-based assertions were used.`,
           };
         }
         return { error: 'No response yet for this request — send it first, or start Ollama for AI generation.' };
@@ -522,6 +558,28 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const checked = checkBreakingChangesAgainstSchema(outcome.result.bodyText, req.jsonSchema);
         if (!checked) { return { error: 'No JSON Schema saved on this request.' }; }
         return { compatible: checked.compatible, breaking: checked.breaking, nonBreaking: checked.nonBreaking };
+      },
+      // v0.3.3: export a recorded test run as Markdown. No run id → the
+      // latest run. No runs at all → say so.
+      exportReport: (runId) => {
+        const run = runId
+          ? this.state.testRuns.find((r) => r.id === runId)
+          : this.state.testRuns[0];
+        if (!run) { return { error: runId ? 'No test run with that id' : 'No test runs recorded yet — run a test or a suite first.' }; }
+        return { text: exportTestReportMarkdown(run) };
+      },
+      // v0.3.3: export a collection as an OpenAPI 3 document. The last
+      // observed status per request (when known) is added next to the
+      // generic 200 response. No auth or headers are exported.
+      exportOpenApi: (collectionId) => {
+        const col = this.findCollection(collectionId);
+        if (!col) { return { error: 'Unknown collection — pass a collection id or name' }; }
+        const lastStatuses: Record<string, number> = {};
+        for (const r of col.requests) {
+          const last = this.lastResponses.get(r.id);
+          if (last?.result) { lastStatuses[r.id] = last.result.status; }
+        }
+        return { text: exportCollectionOpenApi(col, lastStatuses) };
       },
     };
   }
@@ -700,14 +758,14 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         if (!request) { break; }
         const outcome = await this.executeRequest(request);
         if ('error' in outcome) {
-          this.view?.webview.postMessage({ type: 'testResult', requestName: request.name, error: outcome.error, passed: 0, failed: 0, details: [] });
+          this.view?.webview.postMessage({ type: 'testResult', requestId: request.id, requestName: request.name, error: outcome.error, passed: 0, failed: 0, details: [] });
         } else {
           const details = evaluateAssertions(outcome.result, (request as ApiRequest & { assertions?: Assertion[] }).assertions || []);
           const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, request.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
           const breaking = this.breakingCheckFor(request, outcome.result);
           this.view?.webview.postMessage({
-            type: 'testResult', requestName: request.name,
+            type: 'testResult', requestId: request.id, requestName: request.name,
             passed: details.filter((d) => d.passed).length, failed: details.filter((d) => !d.passed).length, details,
             breaking,
           });
@@ -818,7 +876,10 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       case 'generateAssertions': {
         const result = msg.result as HttpResult | undefined;
         if (result) {
-          this.view?.webview.postMessage({ type: 'generatedAssertions', assertions: generateAssertionsFromResponse(result) });
+          // v0.3.3: smart assertions — the whole response body, nested
+          // fields and array items included, not just top-level fields.
+          const assertions = generateSmartAssertions(result);
+          this.view?.webview.postMessage({ type: 'generatedAssertions', assertions, count: assertions.length });
         }
         break;
       }
@@ -868,14 +929,107 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         if (!request) { break; }
         const result = msg.result as HttpResult | undefined;
         const error = typeof msg.error === 'string' ? msg.error : undefined;
-        const ai = await callOllama(this.aiSettings(), buildExplainPrompt(request, result ?? null, error));
-        if (ai.ok && ai.text.trim()) {
-          this.view?.webview.postMessage({ type: 'aiExplanation', source: 'ai', text: ai.text.trim() });
-        } else {
-          // Labelled fallback: the sidebar shows this came from the
-          // rule-based explainer, not from AI.
-          this.view?.webview.postMessage({ type: 'aiExplanation', source: 'rule-based', text: explainFailureRuleBased(request, result ?? null, error) });
+        const explained = await this.explainFor(request, result ?? null, error);
+        this.view?.webview.postMessage({ type: 'aiExplanation', source: explained.source, text: explained.text });
+        break;
+      }
+      // --- v0.3.3: per-failure explanations, regression tests, exports ---
+      // explainFailureFor: explain one failed result, wherever it came
+      // from — a single test or one request inside a suite run. The
+      // sidebar passes a key; the explanation comes back with that key
+      // so it can be shown under the right result row. The request is
+      // found by id when given; otherwise the posted request/result are
+      // used (single-test case, where the request may be unsaved).
+      case 'explainFailureFor': {
+        const key = String(msg.key || '');
+        const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+        const saved = requestId ? this.findRequest(requestId) : undefined;
+        const req = saved || (request as ApiRequest | undefined);
+        if (!req) {
+          this.view?.webview.postMessage({ type: 'failureExplanation', key, error: 'That request is no longer available.' });
+          break;
         }
+        const postedResult = msg.result as HttpResult | undefined;
+        const postedError = typeof msg.error === 'string' ? msg.error : undefined;
+        const last = saved ? this.lastResponses.get(saved.id) : undefined;
+        const result = postedResult ?? last?.result ?? null;
+        const error = postedError ?? last?.error;
+        if (!result && !error) {
+          this.view?.webview.postMessage({ type: 'failureExplanation', key, error: 'No response recorded for this request yet — run it first, then ask for an explanation.' });
+          break;
+        }
+        const explained = await this.explainFor(req, result, error);
+        this.view?.webview.postMessage({ type: 'failureExplanation', key, source: explained.source, text: explained.text });
+        break;
+      }
+      case 'saveRegressionTest': {
+        const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+        const saved = requestId ? this.findRequest(requestId) : undefined;
+        const req = saved || (request as ApiRequest | undefined);
+        if (!req) {
+          this.view?.webview.postMessage({ type: 'regressionSaved', ok: false, error: 'That request is no longer available.' });
+          break;
+        }
+        const postedResult = msg.result as HttpResult | undefined;
+        const postedError = typeof msg.error === 'string' ? msg.error : undefined;
+        const last = saved ? this.lastResponses.get(saved.id) : undefined;
+        const result = postedResult ?? last?.result ?? null;
+        const error = postedError ?? last?.error;
+        if (!result && !error) {
+          this.view?.webview.postMessage({ type: 'regressionSaved', ok: false, error: 'Nothing to save — run the request first so there is a failure to capture.' });
+          break;
+        }
+        // The failure summary comes from evaluating the request's own
+        // assertions against the failed response (or the send error).
+        const details = result ? evaluateAssertions(result, req.assertions || []) : [];
+        if (result) {
+          const schemaDetail = evaluateJsonSchemaAssertion(result, req.jsonSchema);
+          if (schemaDetail) { details.push(schemaDetail); }
+        }
+        const entry = buildRegressionEntry(req, result, error, details);
+        this.state.regressionTests.unshift(entry);
+        this.state.regressionTests = this.state.regressionTests.slice(0, 20);
+        await this.save();
+        this.postState();
+        this.view?.webview.postMessage({ type: 'regressionSaved', ok: true, name: entry.requestName });
+        break;
+      }
+      case 'runRegressionTest': {
+        const entry = this.state.regressionTests.find((r) => r.id === msg.id);
+        if (!entry) {
+          this.view?.webview.postMessage({ type: 'regressionResult', id: String(msg.id || ''), fixed: false, passed: 0, failed: 0, error: 'That regression test no longer exists.' });
+          break;
+        }
+        const outcome = await this.runRegressionTestInternal(entry);
+        this.view?.webview.postMessage({ type: 'regressionResult', id: entry.id, ...outcome });
+        break;
+      }
+      case 'deleteRegressionTest':
+        this.state.regressionTests = this.state.regressionTests.filter((r) => r.id !== msg.id);
+        await this.save();
+        this.postState();
+        break;
+      case 'exportTestReport': {
+        const run = this.state.testRuns.find((r) => r.id === msg.runId);
+        if (!run) {
+          this.view?.webview.postMessage({ type: 'exportResult', ok: false, error: 'That test run is no longer available.' });
+          break;
+        }
+        this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exportTestReportMarkdown(run), copy: true });
+        break;
+      }
+      case 'exportCollectionOpenApi': {
+        const col = this.state.collections.find((c) => c.id === msg.id);
+        if (!col) {
+          this.view?.webview.postMessage({ type: 'exportResult', ok: false, error: 'That collection is no longer available.' });
+          break;
+        }
+        const lastStatuses: Record<string, number> = {};
+        for (const r of col.requests) {
+          const last = this.lastResponses.get(r.id);
+          if (last?.result) { lastStatuses[r.id] = last.result.status; }
+        }
+        this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exportCollectionOpenApi(col, lastStatuses), copy: true });
         break;
       }
       case 'aiGenerateRequest': {
@@ -1074,7 +1228,7 @@ export function activate(context: vscode.ExtensionContext): void {
       environments,
       activeEnvId: environments[0].id,
       history: [],
-      suites: [], testRuns: [], mocks: [],
+      suites: [], testRuns: [], mocks: [], regressionTests: [],
     };
   }
   // Ensure the Custom collection exists even for states seeded earlier.
@@ -1085,6 +1239,8 @@ export function activate(context: vscode.ExtensionContext): void {
   if (!Array.isArray(state.suites)) { state.suites = []; }
   if (!Array.isArray(state.testRuns)) { state.testRuns = []; }
   if (!Array.isArray(state.mocks)) { state.mocks = []; }
+  // v0.3.3: regression tests for states saved by earlier versions.
+  if (!Array.isArray(state.regressionTests)) { state.regressionTests = []; }
   const provider = new ApiStudioProvider(context, state);
   context.subscriptions.push(
     { dispose: () => { provider.stopMockServer(); provider.stopMcpServer(); provider.stopSse(); } },

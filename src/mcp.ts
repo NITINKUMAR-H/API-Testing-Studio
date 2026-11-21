@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.2.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.3.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -8,8 +8,8 @@
 // the tools honest about saved collections.
 //
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
-// the 2 earlier extras (list requests, send one-off request) and the v0.3.2
-// breaking-change check: 13 in total.
+// the 2 earlier extras (list requests, send one-off request), the v0.3.2
+// breaking-change check, and the v0.3.3 report + OpenAPI exports: 15 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
@@ -67,6 +67,8 @@ export interface McpContext {
   explainFailure(requestId: string): Promise<{ source: 'ai' | 'rule-based'; text: string } | { error: string }>;
   generateDocs(collectionId: string): { text: string } | { error: string };
   checkBreakingChanges(requestId: string): Promise<McpBreakingResult | { error: string }>;
+  exportReport(runId?: string): { text: string } | { error: string };
+  exportOpenApi(collectionId: string): { text: string } | { error: string };
 }
 
 const TOOLS = [
@@ -157,6 +159,16 @@ const TOOLS = [
     name: 'apidiya_check_breaking_changes',
     description: 'Check whether a saved request\'s live API has broken its contract: sends the request, then compares the response against the request\'s saved JSON Schema. Returns compatible (true/false), breaking changes (missing required fields, type changes, values outside the saved enum, non-JSON responses) and non-breaking additions (new optional properties). If the request has no saved schema it says so and suggests saving a baseline first — it never invents one.',
     inputSchema: { type: 'object', properties: { requestId: { type: 'string' } }, required: ['requestId'] },
+  },
+  {
+    name: 'apidiya_export_report',
+    description: 'Export a recorded test run as a Markdown report (totals, per-request pass/fail with assertion results, breaking-change counts). Pass a run id, or omit it for the latest run. No secrets are included.',
+    inputSchema: { type: 'object', properties: { runId: { type: 'string' } } },
+  },
+  {
+    name: 'apidiya_export_openapi',
+    description: 'Export a collection (by collection id or name) as an OpenAPI 3 JSON document: paths from request URLs, operations by method, query and path parameters, request bodies from saved JSON bodies, and the last observed status next to the generic 200 response. No auth or headers are exported, so no secret can leak.',
+    inputSchema: { type: 'object', properties: { collectionId: { type: 'string' } }, required: ['collectionId'] },
   },
 ];
 
@@ -299,6 +311,16 @@ export async function handleMcpMessage(
               : []),
           ];
           return respond(textResult(lines.join('\n')));
+        }
+        if (name === 'apidiya_export_report') {
+          const r = ctx.exportReport(args.runId !== undefined ? String(args.runId) : undefined);
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(r.text));
+        }
+        if (name === 'apidiya_export_openapi') {
+          const r = ctx.exportOpenApi(String(args.collectionId || ''));
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(r.text));
         }
         return fail(-32602, `Unknown tool: ${name}`);
       }

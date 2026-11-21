@@ -19,8 +19,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </style>
 </head>
 <body>
-<h2>ApiDiya <span class="small">v0.3.2</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<h2>ApiDiya <span class="small">v0.3.3</span></h2>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -84,6 +84,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </div>
 <div class="row"><input id="asHeader" placeholder="Header name (for header kinds)"><input id="asExpected" placeholder="Expected value"></div>
 <button id="addAs">Add assertion</button><button id="runTest">Run test</button><button id="genAs" class="secondary">Generate from last response</button>
+<div id="genAsReport" class="small"></div>
 <div id="assertions"></div>
 <div id="testResult"></div>
 <label class="small">JSON Schema for this request (optional — the last response is checked against it on every test run, and it is saved with the request)</label>
@@ -123,9 +124,15 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <h3>Recent test runs</h3>
 <div id="testRuns"></div>
 
+<h3>Regression tests</h3>
+<p class="small">Failures you saved for re-checking. Running one re-sends the saved snapshot — never the live edited request — and says whether it is fixed or still failing. Save one from any failed test result, single or in a suite.</p>
+<div id="regressionTests"></div>
+<div id="regressionStatus" class="small"></div>
+
 <h3>Import / Export</h3>
 <p class="small">Export is ApiDiya JSON. Import accepts ApiDiya JSON, a Postman v2.1 collection, or an OpenAPI 3 JSON document.</p>
 <div class="row"><select id="exportCol"></select><button id="exportBtn" class="secondary">Export collection</button></div>
+<div class="row"><select id="openApiCol"></select><button id="exportOpenApiBtn" class="secondary">Export collection as OpenAPI</button></div>
 <textarea id="exportText" placeholder="Exported JSON appears here. Copy it, or paste JSON below and import it." style="min-height:100px"></textarea>
 <button id="importBtn">Import pasted JSON</button>
 <div id="importResult" class="small"></div>
@@ -166,7 +173,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div id="sseLog"></div>
 
 <h3>MCP server (for AI agents)</h3>
-<p class="small">Exposes your collections as 13 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, get the last response, import OpenAPI, generate tests, run suites, explain failures, generate docs, and check breaking changes. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
+<p class="small">Exposes your collections as 15 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, get the last response, import OpenAPI, generate tests, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
 <div class="row"><input id="mcpPort" value="3102"><button id="startMcp">Start MCP server</button><button id="stopMcp" class="secondary">Stop</button></div>
 <div id="mcpStatus" class="small">MCP server stopped.</div>
 <label class="small">MCP host config (Streamable HTTP)</label>
@@ -176,6 +183,10 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <script nonce="__NONCE__">
 const vscode = acquireVsCodeApi();
 let state = null, currentId = null, currentAssertions = [], lastResult = null, lastError = null, aiProposal = null;
+// v0.3.3: suiteExplainSeq keeps per-failure explanation slots unique
+// across suite runs; lastRegressionResult survives a re-render so a
+// regression run's verdict is not wiped by the next state post.
+let suiteExplainSeq = 0, lastRegressionResult = null;
 const $ = (id) => document.getElementById(id);
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function currentRequest(){
@@ -227,8 +238,18 @@ function render(){
     '<button onclick="runSuite(\'' + s.id + '\')">Run suite</button> ' +
     '<button class="secondary" onclick="delSuite(\'' + s.id + '\')">Delete</button></div>').join('') || '<p class="small">No suites yet.</p>';
   $('testRuns').innerHTML = (state.testRuns || []).map(t =>
-    '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed · ' + esc(t.executedAt) + '</div>').join('') || '<p class="small">No test runs yet.</p>';
+    '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed · ' + esc(t.executedAt) +
+    ' <button class="secondary" onclick="exportReport(\'' + t.id + '\')">Export report</button></div>').join('') || '<p class="small">No test runs yet.</p>';
+  // v0.3.3: regression tests — snapshots of past failures, with Run / Delete.
+  $('regressionTests').innerHTML = (state.regressionTests || []).map(r =>
+    '<div class="item"><b>' + esc(r.requestName) + '</b> ' + esc(r.method) + ' ' + esc(r.url) +
+    '<br><span class="small">' + esc(r.summary) + ' · ' + esc(r.failedAt) + '</span> ' +
+    '<button onclick="runRegression(\'' + r.id + '\')">Run</button> ' +
+    '<button class="secondary" onclick="delRegression(\'' + r.id + '\')">Delete</button>' +
+    '<div id="regression-run-' + r.id + '"></div></div>').join('') || '<p class="small">No regression tests yet — save one from a failed test result.</p>';
+  if (lastRegressionResult) { fillRegressionResult(lastRegressionResult); }
   $('exportCol').innerHTML = state.collections.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  $('openApiCol').innerHTML = state.collections.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
   $('curlCol').innerHTML = state.collections.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
   $('ddSuite').innerHTML = (state.suites || []).map(s => '<option value="' + s.id + '">' + esc(s.name) + '</option>').join('') || '<option value="">(no suites yet)</option>';
   $('mocks').innerHTML = (state.mocks || []).map(m =>
@@ -254,6 +275,42 @@ window.rerun = (id) => vscode.postMessage({ type: 'rerunHistory', id });
 window.runSuite = (id) => vscode.postMessage({ type: 'runSuite', id });
 window.delSuite = (id) => vscode.postMessage({ type: 'deleteSuite', id });
 window.delMock = (id) => vscode.postMessage({ type: 'deleteMock', id });
+// v0.3.3: per-failure actions. explainFailure asks for a plain-words
+// explanation of one failed result (single test or one suite row) and
+// shows it under that result; saveRegression saves the failure as a
+// regression test; runRegression / delRegression manage the saved list.
+window.explainFailure = (key, requestId) => {
+  const slot = $('explain-' + key);
+  if (slot) { slot.innerHTML = '<p class="small">Explaining…</p>'; }
+  vscode.postMessage({ type: 'explainFailureFor', key, requestId,
+    request: key === 'single' ? currentRequest() : undefined,
+    result: key === 'single' ? lastResult : undefined,
+    error: key === 'single' ? lastError : undefined });
+};
+window.saveRegression = (key, requestId) => {
+  vscode.postMessage({ type: 'saveRegressionTest', requestId,
+    request: key === 'single' ? currentRequest() : undefined,
+    result: key === 'single' ? lastResult : undefined,
+    error: key === 'single' ? lastError : undefined });
+};
+window.runRegression = (id) => {
+  const slot = $('regression-run-' + id);
+  if (slot) { slot.innerHTML = '<p class="small">Running…</p>'; }
+  vscode.postMessage({ type: 'runRegressionTest', id });
+};
+window.delRegression = (id) => vscode.postMessage({ type: 'deleteRegressionTest', id });
+window.exportReport = (id) => vscode.postMessage({ type: 'exportTestReport', runId: id });
+// v0.3.3: fill one regression run's verdict slot (called on the message
+// and again on re-render, so the verdict survives a state post).
+function fillRegressionResult(m){
+  const slot = $('regression-run-' + m.id);
+  if (!slot) { return; }
+  if (m.error) { slot.innerHTML = '<p class="bad"><b>Still failing</b> — ' + esc(m.error) + '</p>'; return; }
+  slot.innerHTML = m.fixed
+    ? '<p class="ok"><b>Fixed ✓</b> — all ' + m.passed + ' assertion(s) pass now.</p>'
+    : '<p class="bad"><b>Still failing</b> — ' + m.failed + ' of ' + (m.passed + m.failed) + ' assertion(s) fail.</p>' +
+      m.details.map(d => '<div class="small">' + (d.passed ? '✓ ' : '✗ ') + esc(d.message) + '</div>').join('');
+}
 window.aiGenMock = (id) => { $('aiMockStatus').textContent = 'Asking local AI for a mock body…'; vscode.postMessage({ type: 'aiGenerateMock', mockId: id }); };
 $('addAs').onclick = () => {
   const kind = $('asKind').value, expected = $('asExpected').value;
@@ -290,6 +347,7 @@ $('saveSuite').onclick = () => {
   if ($('suiteName').value.trim() && ids.length) vscode.postMessage({ type: 'createSuite', name: $('suiteName').value.trim(), requestIds: ids });
 };
 $('exportBtn').onclick = () => vscode.postMessage({ type: 'exportCollection', id: $('exportCol').value });
+$('exportOpenApiBtn').onclick = () => vscode.postMessage({ type: 'exportCollectionOpenApi', id: $('openApiCol').value });
 $('importBtn').onclick = () => vscode.postMessage({ type: 'importCollection', text: $('exportText').value });
 $('addMock').onclick = () => vscode.postMessage({ type: 'addMock', mock: { method: $('mockMethod').value, path: $('mockPath').value, status: $('mockStatusCode').value, body: $('mockBody').value } });
 $('startMock').onclick = () => vscode.postMessage({ type: 'startMock', port: $('mockPort').value });
@@ -338,19 +396,62 @@ window.addEventListener('message', (e) => {
       $('breakingResult').innerHTML = breakingHtml(m.breaking); }
   }
   if (m.type === 'testResult') {
+    // v0.3.3: a failed single test gets per-failure actions — explain it
+    // in plain words, or save it as a regression test.
+    const failed = !!m.error || (m.failed || 0) > 0;
     $('testResult').innerHTML = m.error ? '<p>Test error: ' + esc(m.error) + '</p>'
       : '<p><b>' + esc(m.requestName) + ': ' + m.passed + ' passed, ' + m.failed + ' failed</b></p>' +
         m.details.map(d => '<div class="small">' + (d.passed ? '✓ ' : '✗ ') + esc(d.message) + '</div>').join('') +
         breakingHtml(m.breaking);
+    if (failed) {
+      $('testResult').innerHTML += '<div><button class="secondary" onclick="explainFailure(\'single\',\'' + (m.requestId || '') + '\')">Explain this failure</button>' +
+        '<button class="secondary" onclick="saveRegression(\'single\',\'' + (m.requestId || '') + '\')">Save as regression test</button></div>' +
+        '<div id="explain-single"></div>';
+    }
   }
   if (m.type === 'suiteResult') {
+    // v0.3.3: each failed request inside a suite run gets its own
+    // explain / save actions, under its own row.
+    suiteExplainSeq++;
     $('testResult').innerHTML = '<p><b>Suite ' + esc(m.suiteName) + ': ' + m.passed + ' passed, ' + m.failed + ' failed</b></p>' +
       (m.breakingRequests ? '<p class="bad"><b>⚠ ' + m.breakingRequests + ' request(s) with breaking changes</b></p>' : '') +
-      m.results.map(r => '<div class="small">' + esc(r.requestName) + ' — ' + r.passed + ' passed, ' + r.failed + ' failed' + (r.error ? ' (error: ' + esc(r.error) + ')' : '') +
-        (r.breakingChanges ? (r.breakingChanges.compatible ? ' · no breaking changes' : ' · <span class="bad"><b>' + r.breakingChanges.breaking.length + ' breaking change(s)</b></span>') : '') + '</div>').join('');
+      m.results.map(r => {
+        const key = 's' + suiteExplainSeq + '-' + r.requestId;
+        const failed = !!r.error || (r.failed || 0) > 0;
+        return '<div class="small">' + esc(r.requestName) + ' — ' + r.passed + ' passed, ' + r.failed + ' failed' + (r.error ? ' (error: ' + esc(r.error) + ')' : '') +
+        (r.breakingChanges ? (r.breakingChanges.compatible ? ' · no breaking changes' : ' · <span class="bad"><b>' + r.breakingChanges.breaking.length + ' breaking change(s)</b></span>') : '') + '</div>' +
+        (failed ? '<div><button class="secondary" onclick="explainFailure(\'' + key + '\',\'' + r.requestId + '\')">Explain this failure</button>' +
+          '<button class="secondary" onclick="saveRegression(\'' + key + '\',\'' + r.requestId + '\')">Save as regression test</button></div>' +
+          '<div id="explain-' + key + '"></div>' : '');
+      }).join('');
   }
-  if (m.type === 'generatedAssertions') { currentAssertions = m.assertions; renderAssertions(); }
-  if (m.type === 'exportResult') { $('exportText').value = m.json; $('importResult').textContent = 'Exported. Copy the JSON above.'; }
+  if (m.type === 'generatedAssertions') {
+    // v0.3.3: smart assertions — report how many were created.
+    $('genAsReport').textContent = (m.count || m.assertions.length) > 0
+      ? 'Created ' + (m.count || m.assertions.length) + ' smart assertion(s) from the last response — nested fields, array items and the content-type header are covered.'
+      : 'No assertions could be generated from this response.';
+    currentAssertions = m.assertions; renderAssertions();
+  }
+  if (m.type === 'failureExplanation') {
+    const slot = m.key ? $('explain-' + m.key) : null;
+    if (slot) {
+      slot.innerHTML = m.error ? '<p class="bad">' + esc(m.error) + '</p>'
+        : '<pre>' + esc(m.text || '') + '</pre><p class="small">[' + (m.source === 'ai' ? 'Local AI (Ollama)' : 'Rule-based explanation — Ollama was not available') + ']</p>';
+    }
+  }
+  if (m.type === 'regressionSaved') {
+    $('regressionStatus').textContent = m.ok
+      ? '✓ Saved "' + m.name + '" as a regression test — it is in the list below.'
+      : (m.error || 'Could not save the regression test.');
+  }
+  if (m.type === 'regressionResult') { lastRegressionResult = m; fillRegressionResult(m); }
+  if (m.type === 'exportResult') {
+    if (m.error) { $('importResult').textContent = m.error; }
+    else {
+      $('exportText').value = m.json; $('importResult').textContent = 'Exported. Copy the JSON above.';
+      if (m.copy) { navigator.clipboard.writeText(m.json || ''); $('importResult').textContent = 'Exported and copied to the clipboard.'; }
+    }
+  }
   if (m.type === 'importResult') { $('importResult').textContent = m.ok ? ('Imported ' + m.count + ' collection(s): ' + m.names.join(', ')) : ('Import failed: ' + m.error); }
   if (m.type === 'mockStatus') { $('mockStatus').textContent = m.error ? ('Mock server error: ' + m.error) : (m.running ? ('Mock server running on http://localhost:' + m.port) : 'Mock server stopped.'); }
   if (m.type === 'aiMockResult') {

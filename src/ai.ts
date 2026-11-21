@@ -108,7 +108,10 @@ export function parseGeneratedAssertions(text: string): ParsedAssertions {
 /** Prompt asking the model to explain a failed request in plain words. */
 export function buildExplainPrompt(request: ApiRequest, response: HttpResult | null, error?: string): string {
   const lines = [
-    'You are helping debug a failed API request. Explain in plain language, in at most 8 short lines: what went wrong, the most likely causes, and what to check next. No code, no JSON, just the explanation.',
+    'You are helping debug a failed API request. Explain in plain language, no code, no JSON — use exactly these three short sections, each on its own line(s):',
+    '"What happened:" — one or two sentences on what went wrong.',
+    '"Most likely cause:" — the single most likely reason, in plain words.',
+    '"Check next:" — the one or two concrete things to check first.',
     `Request: ${request.method} ${request.url}`,
   ];
   if (response) {
@@ -137,56 +140,75 @@ function statusMeaning(status: number): string {
 
 /**
  * Rule-based failure explanation, used when Ollama is unavailable. Pure
- * text from the status code / error only — no model involved.
+ * text from the status code / error only — no model involved. It has the
+ * same three labelled sections the AI prompt asks for: "What happened",
+ * "Most likely cause", "Check next".
  */
 export function explainFailureRuleBased(request: ApiRequest, response: HttpResult | null, error?: string): string {
-  const lines: string[] = [];
+  const sections = (what: string, cause: string, next: string): string =>
+    `What happened: ${what}\nMost likely cause: ${cause}\nCheck next: ${next}`;
   if (error) {
-    lines.push(`The request never got a response: ${error}.`);
+    const what = `The request never got a response: ${error}.`;
     if (/timed out|timeout|aborted/i.test(error)) {
-      lines.push('Likely causes: the server is slow or not responding, or the network dropped the request.');
-      lines.push('Check: is the server running? Try the same URL in a browser or with a longer wait. If it is a local server, check it is still up.');
-    } else if (/ECONNREFUSED|connect/i.test(error)) {
-      lines.push('Likely causes: nothing is listening on that host and port.');
-      lines.push('Check: is the server running on that port? Is the host and port in the URL right (for a local server, is it localhost and the right port)?');
-    } else if (/ENOTFOUND|getaddrinfo|DNS|fetch failed/i.test(error)) {
-      lines.push('Likely causes: the host name does not resolve, or the machine is offline.');
-      lines.push('Check: is the host name spelled right? Are you online? Can you open the base URL in a browser?');
-    } else {
-      lines.push('Likely causes: the server is down, the URL is wrong, or the network blocked the request.');
-      lines.push('Check: the URL, that the server is running, and your network connection.');
+      return sections(what,
+        'the server is slow or not responding, or the network dropped the request.',
+        'is the server running? Try the same URL in a browser or with a longer wait. If it is a local server, check it is still up.');
     }
-    return lines.join('\n');
+    if (/ECONNREFUSED|connect/i.test(error)) {
+      return sections(what,
+        'nothing is listening on that host and port.',
+        'is the server running on that port? Is the host and port in the URL right (for a local server, is it localhost and the right port)?');
+    }
+    if (/ENOTFOUND|getaddrinfo|DNS|fetch failed/i.test(error)) {
+      return sections(what,
+        'the host name does not resolve, or the machine is offline.',
+        'is the host name spelled right? Are you online? Can you open the base URL in a browser?');
+    }
+    return sections(what,
+      'the server is down, the URL is wrong, or the network blocked the request.',
+      'the URL, that the server is running, and your network connection.');
   }
   if (!response) {
-    lines.push('No response was recorded for this request yet — send it first, then ask for an explanation.');
-    return lines.join('\n');
+    return sections(
+      'No response was recorded for this request yet.',
+      'the request has not been sent yet.',
+      'send the request first, then ask for an explanation.');
   }
-  lines.push(`HTTP ${response.status} ${response.statusText} — ${statusMeaning(response.status)}.`);
+  const what = `HTTP ${response.status} ${response.statusText} — ${statusMeaning(response.status)}.`;
   if (response.status === 401 || response.status === 403) {
-    lines.push('Likely causes: a missing, expired or wrong token/key, or the account lacks permission for this resource.');
-    lines.push('Check: the Auth field (re-enter the token — saved tokens are not shown), the header name for API keys, and whether the token has expired.');
-  } else if (response.status === 404) {
-    lines.push('Likely causes: a wrong path, a wrong id in the URL, or the wrong environment (check {{baseUrl}}).');
-    lines.push('Check: the URL path, the id, and that the active environment points at the server you mean.');
-  } else if (response.status === 400 || response.status === 422) {
-    lines.push('Likely causes: the request body or query does not match what the server expects.');
-    lines.push('Check: required fields, field names and types in the body, and the Content-Type header (usually application/json).');
-  } else if (response.status === 405) {
-    lines.push('Likely causes: the method is wrong for this endpoint (e.g. POST where the server expects GET).');
-    lines.push('Check: the method and the API documentation for this endpoint.');
-  } else if (response.status === 429) {
-    lines.push('Likely causes: too many requests in a short time.');
-    lines.push('Check: wait a minute and retry; if it keeps happening, the server may need an API key with a higher limit.');
-  } else if (response.status >= 500) {
-    lines.push('Likely causes: a bug or outage on the server side, not in this request.');
-    lines.push('Check: the server logs if it is yours; otherwise retry in a minute and, if it persists, report it to whoever runs the API.');
-  } else {
-    lines.push('The request itself succeeded. Look at which assertions failed: a JSON field that changed, a missing field, or a different value than expected.');
-    lines.push('Check: the response body against the assertions, and whether the data on the server changed since the assertions were written.');
+    return sections(what,
+      'a missing, expired or wrong token/key, or the account lacks permission for this resource.',
+      'the Auth field (re-enter the token — saved tokens are not shown), the header name for API keys, and whether the token has expired.');
   }
-  if (request.body) { lines.push(`Request sent: ${request.method} ${request.url}.`); }
-  return lines.join('\n');
+  if (response.status === 404) {
+    return sections(what,
+      'a wrong path, a wrong id in the URL, or the wrong environment (check {{baseUrl}}).',
+      'the URL path, the id, and that the active environment points at the server you mean.');
+  }
+  if (response.status === 400 || response.status === 422) {
+    return sections(what,
+      'the request body or query does not match what the server expects.',
+      'required fields, field names and types in the body, and the Content-Type header (usually application/json).');
+  }
+  if (response.status === 405) {
+    return sections(what,
+      'the method is wrong for this endpoint (e.g. POST where the server expects GET).',
+      'the method and the API documentation for this endpoint.');
+  }
+  if (response.status === 429) {
+    return sections(what,
+      'too many requests in a short time.',
+      'wait a minute and retry; if it keeps happening, the server may need an API key with a higher limit.');
+  }
+  if (response.status >= 500) {
+    return sections(what,
+      'a bug or outage on the server side, not in this request.',
+      'the server logs if it is yours; otherwise retry in a minute and, if it persists, report it to whoever runs the API.');
+  }
+  return sections(
+    `HTTP ${response.status} ${response.statusText} — the request itself succeeded, but its assertions failed.`,
+    'a JSON field that changed, a missing field, or a different value than expected.',
+    'the response body against the assertions, and whether the data on the server changed since the assertions were written.');
 }
 
 /** Prompt asking the model to turn plain words into one API request as JSON. */

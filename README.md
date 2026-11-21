@@ -6,7 +6,7 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.2-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.3-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
 [![Downloads](https://img.shields.io/badge/Downloads-1398-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.2 |
+| **Version** | 0.3.3 |
 | **Downloads** | 1398 on Open VSX (18 Nov 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
@@ -38,14 +38,23 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.2.vsix / apidiya-antigravity-0.3.2.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.3.vsix / apidiya-antigravity-0.3.3.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### Latest: Breaking-change detection (v0.3.2)
+### Latest: Plain-words failure explanations, smart assertions, regression tests, exports (v0.3.3)
+
+- **Explain a failed request in plain words — where the failure happened:** every failed result now gets an "Explain this failure" button right under it — a single test result and every failed request inside a suite run. The explanation has exactly three short sections — **What happened**, **Most likely cause**, **Check next** — in plain language, no code, no JSON. It comes from your local Ollama when it answers; when Ollama is unavailable the same three sections come from the rule-based explainer, clearly labelled as such. The sidebar "Explain last failure" button still works as before.
+- **Smart assertions from a sample response:** "Generate from last response" now walks the whole response body — nested objects by dot path (`data.user.email`), array items (`items[0].id`), the content-type header, and one distinctive string — up to 15 assertions, and the sidebar reports how many were created. Only assertion kinds the evaluator can actually check are emitted, so every generated assertion passes against the response it was generated from. Nulls, very long values and duplicate paths are skipped.
+- **Regression tests from past failures:** any failed result — single or in a suite — gets a "Save as regression test" button. It stores a snapshot of the failed request (method, URL, headers, body, auth type — never the secret value), the request name, when it failed, and a short failure summary. The new "Regression tests" section lists them (20 at most, oldest dropped) with **Run** and **Delete**. Running one re-sends the saved snapshot with its saved assertions and reports **Fixed ✓** when it passes now or **Still failing** with the failure summary. Running never modifies the original request or collection; the auth secret is re-read from the OS keychain at run time.
+- **Export test reports and docs:** every recent test run gets an "Export report" button that puts a Markdown report (title, date, suite/request name, totals, per-request pass/fail with assertion results, breaking-change counts) into the export box and copies it. "Export collection as OpenAPI" in Import / Export builds an OpenAPI 3 document from a collection — paths from request URLs, operations by method, query parameters, request bodies from saved JSON bodies or saved JSON Schemas, and the last observed status next to the generic 200 response. Neither export ever includes a secret: no auth values and no secret-named headers.
+- **MCP — 15 tools:** two new tools, `apidiya_export_report` (a run id, or the latest run when omitted) and `apidiya_export_openapi` (a collection id or name). Tool results never include secrets.
+- **Honest limits:** explanations are only as good as the last response or error available — they explain what the server said, not why the server did it. Smart assertions only cover what the evaluator can check (status, JSON values, content-type, one distinctive string); they cannot assert on a shape the response does not show. Regression tests re-send a snapshot, not the live edited request — edit the original and the regression test still runs the old snapshot. OpenAPI export is generated from saved requests, not a full spec round-trip: it has no auth, no response schemas beyond the last status, and no servers block.
+
+### Breaking-change detection (v0.3.2)
 
 - **Breaking-change detection:** when a request has a saved JSON Schema (pasted by hand, or captured from the 2xx response on OpenAPI import), ApiDiya checks the live response against it after every send and every test run — and says plainly whether the API broke its contract. **Breaking:** a required field is missing, a field's type changed (integer → string, string → null, object → array), a value falls outside the saved enum, or the response is not JSON at all. **Non-breaking:** a new optional property appears, or new optional fields appear inside array items. A request with no saved schema gets no check and no noise.
 - **Save current response as baseline:** one button under the JSON Schema box infers a schema from the last response and saves it as the request's JSON Schema, reporting how many properties it captured. No last response, or a non-JSON response, gets a clear message instead of an empty schema.
@@ -129,7 +138,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.2.vsix / apidiya-antigravity-0.3.2.vsix`.
+The packaged file is `apidiya-vscode-0.3.3.vsix / apidiya-antigravity-0.3.3.vsix`.
 
 ---
 
