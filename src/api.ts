@@ -15,6 +15,14 @@ export interface ApiRequest {
   assertions?: Assertion[];
   /** Optional JSON Schema (as text) the response body is validated against. */
   jsonSchema?: string;
+  /** 'rest' (default) or 'graphql'. A GraphQL request POSTs {"query","variables"} as JSON. */
+  kind?: 'rest' | 'graphql';
+  /** GraphQL query or mutation text (GraphQL requests only). */
+  graphqlQuery?: string;
+  /** GraphQL variables as a JSON object, as text (GraphQL requests only). */
+  graphqlVariables?: string;
+  /** Optional auto-capture rule: after every send, take the value at jsonPath and store it as {{variable}}. */
+  captureRule?: { jsonPath: string; variable: string };
 }
 export interface ApiCollection { id: string; name: string; requests: ApiRequest[]; }
 export interface Environment { id: string; name: string; variables: Record<string, string>; }
@@ -1238,6 +1246,10 @@ export interface RegressionTest {
   authKeyName: string;
   assertions: Assertion[];
   jsonSchema?: string;
+  /** GraphQL requests keep their kind + query/variables so a re-run sends the same GraphQL body. */
+  kind?: 'rest' | 'graphql';
+  graphqlQuery?: string;
+  graphqlVariables?: string;
   /** Id of the original saved request, when the snapshot came from one. Used only to re-read its keychain secret at run time. */
   originalRequestId?: string;
   failedAt: string;
@@ -1280,6 +1292,9 @@ export function buildRegressionEntry(
     authKeyName: request.authKeyName || 'X-API-Key',
     assertions: (request.assertions || []).map((a) => ({ ...a })),
     jsonSchema: request.jsonSchema,
+    kind: request.kind,
+    graphqlQuery: request.graphqlQuery,
+    graphqlVariables: request.graphqlVariables,
     originalRequestId: request.id && !request.id.startsWith('tmp') ? request.id : undefined,
     failedAt: new Date().toISOString(),
     summary: summariseTestFailure(result, error, details),
@@ -1433,4 +1448,335 @@ export function exportCollectionOpenApi(collection: ApiCollection, lastStatuses?
     info: { title: collection.name, version: '1.0.0' },
     paths,
   }, null, 2);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.4: GraphQL, response chaining (capture variables), response-time
+// trends, and comparing two responses. All pure: no vscode import, no
+// user script is ever executed. GraphQL bodies are sent as data only.
+// Captured values are never handled here at all — the host stores them
+// in the OS keychain; this file only extracts values from a response
+// body and validates variable names. Trends keep just {ms, status, at}
+// per send — no bodies, no headers. The diff is a plain line diff of
+// the two pretty-printed bodies.
+// ---------------------------------------------------------------------------
+
+// --- GraphQL -------------------------------------------------------------
+// A GraphQL request POSTs {"query": ..., "variables": ...} as JSON to the
+// endpoint URL. The response flows through the same viewer, assertions,
+// history and test-run machinery as REST — with one difference: a
+// response carrying a GraphQL "errors" array counts as failed even when
+// the HTTP status is 200, because the server is telling you the query
+// itself failed.
+
+/** The standard introspection query, trimmed to what the sidebar shows: type names and kinds. */
+export const GRAPHQL_INTROSPECTION_QUERY = `query IntrospectionQuery {
+  __schema {
+    queryType { name }
+    mutationType { name }
+    subscriptionType { name }
+    types { name kind description }
+  }
+}`;
+
+/** Build the JSON body for a GraphQL send. Throws a readable Error on bad variables JSON. */
+export function buildGraphqlBody(query: string, variablesText?: string): string {
+  if (!query || !query.trim()) {
+    throw new Error('Type a GraphQL query first — e.g. query { users { id name } }.');
+  }
+  let variables: unknown;
+  if (variablesText && variablesText.trim()) {
+    try { variables = JSON.parse(variablesText); } catch {
+      throw new Error('GraphQL variables are not valid JSON — fix them and try again.');
+    }
+    if (variables === null || typeof variables !== 'object' || Array.isArray(variables)) {
+      throw new Error('GraphQL variables must be a JSON object, e.g. {"id": 1}.');
+    }
+  }
+  return JSON.stringify(variables === undefined ? { query } : { query, variables });
+}
+
+/** The first GraphQL error message in a response body, or null when there is no errors array. Never throws. */
+export function graphqlErrors(bodyText: string): string | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { return null; }
+  const errors = (parsed as Record<string, unknown>).errors;
+  if (!Array.isArray(errors) || errors.length === 0) { return null; }
+  const first = errors[0];
+  if (typeof first === 'string') { return first; }
+  if (first && typeof first === 'object' && typeof (first as Record<string, unknown>).message === 'string') {
+    return (first as Record<string, unknown>).message as string;
+  }
+  return 'Unknown GraphQL error';
+}
+
+/**
+ * An assertion-style detail for a GraphQL error, so it counts in
+ * passed/failed tallies exactly like any other failed assertion. The
+ * assertion object itself is only a carrier for the message — the
+ * evaluator is never asked to check it.
+ */
+export function graphqlErrorDetail(result: HttpResult): AssertionResult | null {
+  const message = graphqlErrors(result.bodyText);
+  if (!message) { return null; }
+  return {
+    assertion: { id: 'as_gql_errors', kind: 'bodyContains', expected: '' },
+    passed: false, message: `GraphQL error: ${message}`,
+  };
+}
+
+/** Read the type names out of an introspection response. Capped at 100 types. Never throws. */
+export function parseIntrospectionTypes(bodyText: string): { types: string[]; error?: string } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch {
+    return { types: [], error: 'The introspection response is not valid JSON — this endpoint may not speak GraphQL.' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { types: [], error: 'The introspection response is not a JSON object.' };
+  }
+  const data = (parsed as Record<string, unknown>).data as Record<string, unknown> | undefined;
+  const errors = (parsed as Record<string, unknown>).errors;
+  if (Array.isArray(errors) && errors.length > 0) {
+    const first = errors[0];
+    const message = typeof first === 'string' ? first
+      : (first && typeof first === 'object' && typeof (first as Record<string, unknown>).message === 'string'
+        ? (first as Record<string, unknown>).message as string : 'Unknown GraphQL error');
+    return { types: [], error: `Introspection failed: ${message}` };
+  }
+  const schema = data?.__schema as Record<string, unknown> | undefined;
+  const types = schema?.types;
+  if (!Array.isArray(types)) {
+    return { types: [], error: 'This endpoint did not return a GraphQL schema — introspection may be disabled on this server.' };
+  }
+  const names = types
+    .map((t) => (t && typeof t === 'object' ? (t as Record<string, unknown>).name : undefined))
+    .filter((n): n is string => typeof n === 'string' && n.length > 0)
+    .slice(0, 100);
+  return { types: names };
+}
+
+// --- Chaining: capture a value from a response ----------------------------
+// A captured value is usually a token, so it is NEVER stored by this
+// file or in globalState: the host puts it in the OS keychain and only
+// a masked preview (first 4 characters + •••) is ever shown. This file
+// only extracts the value and validates the variable name. Variable
+// names must match the {{variable}} substitution pattern, or the value
+// could never be used in a later request.
+
+export function isValidVariableName(name: string): boolean {
+  return /^[A-Za-z0-9_.-]+$/.test(name);
+}
+
+/** First 4 characters + ••• — never the full value. Short values show only •••. */
+export function maskCapturedValue(value: string): string {
+  return value.length > 4 ? `${value.slice(0, 4)}•••` : '•••';
+}
+
+/**
+ * Extract the value at a JSON path (e.g. $.token, $.data.user.id, or
+ * data.user.id) from a response body. Objects/arrays come back as their
+ * JSON text so they can still be substituted as {{variables}}. Returns
+ * found: false when the body is not JSON or the path is missing.
+ */
+export function extractJsonPathValue(bodyText: string, jsonPath: string): { found: boolean; text?: string } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return { found: false }; }
+  const path = jsonPath.trim().replace(/^\$\.?/, '');
+  if (!path) { return { found: false }; }
+  const value = getJsonValue(parsed, path);
+  if (value === undefined) { return { found: false }; }
+  return { found: true, text: asText(value) };
+}
+
+// --- Response-time trends -------------------------------------------------
+// One entry per send: just the time, the status and the moment — no
+// bodies, no headers. The host caps each request at 20 entries and the
+// total across all requests at 500.
+
+export interface ResponseTimeEntry { ms: number; status: number; at: string; }
+
+/** Append one response-time entry, capped at 20 per request (oldest dropped). Pure. */
+export function appendResponseTimeEntry(list: ResponseTimeEntry[], entry: ResponseTimeEntry): ResponseTimeEntry[] {
+  const out = [...list, entry];
+  if (out.length > 20) { out.splice(0, out.length - 20); }
+  return out;
+}
+
+/**
+ * Trim the total stored response-time entries across all requests to the
+ * cap (default 500), dropping the oldest entries first. Mutates the map
+ * in place (the host keeps the same object reference in state). Pure.
+ */
+export function trimResponseTimesTotal(times: Record<string, ResponseTimeEntry[]>, cap = 500): void {
+  let total = Object.values(times).reduce((n, l) => n + l.length, 0);
+  while (total > cap) {
+    let oldestKey: string | undefined;
+    let oldestAt = '';
+    for (const [key, list] of Object.entries(times)) {
+      if (list.length > 0 && (oldestAt === '' || list[0].at < oldestAt)) { oldestAt = list[0].at; oldestKey = key; }
+    }
+    if (!oldestKey) { break; }
+    times[oldestKey].shift();
+    total--;
+  }
+}
+
+export type TrendVerdict = 'not-enough-data' | 'slower' | 'faster' | 'about the same';
+
+export interface TrendSummary {
+  count: number;
+  fastest: number | null;
+  slowest: number | null;
+  average: number | null;
+  verdict: TrendVerdict;
+  /** Percentage change from the previous run to the latest, rounded. Null when it cannot be computed. */
+  changePct: number | null;
+}
+
+/**
+ * Fastest / slowest / average over the stored entries, and whether the
+ * latest run is slower, faster or about the same as the one before it —
+ * a change under 10% counts as about the same. With fewer than 2
+ * entries there is no trend to report, so the verdict says so instead
+ * of inventing one. Never throws.
+ */
+export function computeTrend(entries: ResponseTimeEntry[]): TrendSummary {
+  const count = entries.length;
+  if (count === 0) {
+    return { count: 0, fastest: null, slowest: null, average: null, verdict: 'not-enough-data', changePct: null };
+  }
+  const times = entries.map((e) => e.ms);
+  const fastest = Math.min(...times);
+  const slowest = Math.max(...times);
+  const average = Math.round(times.reduce((a, b) => a + b, 0) / count);
+  if (count < 2) {
+    return { count, fastest, slowest, average, verdict: 'not-enough-data', changePct: null };
+  }
+  const prev = entries[count - 2].ms;
+  const latest = entries[count - 1].ms;
+  const changePct = prev === 0 ? (latest === 0 ? 0 : 100) : Math.round(((latest - prev) / prev) * 100);
+  const verdict: TrendVerdict = Math.abs(changePct) < 10 ? 'about the same' : (changePct > 0 ? 'slower' : 'faster');
+  return { count, fastest, slowest, average, verdict, changePct };
+}
+
+// --- Compare two responses (diff) -----------------------------------------
+// A line-based diff of the two pretty-printed bodies (or raw text lines
+// for non-JSON). A run of removed lines followed by a run of added lines
+// pairs up into "changed" lines — the usual way a diff shows an edited
+// block. Diff lines are capped at 200 — when there are more, truncated
+// is true and the counts cover only the lines returned. The comparison
+// is only ever between the last two responses; older responses are not kept.
+
+export interface DiffLine {
+  kind: 'added' | 'removed' | 'changed';
+  /** The new line (added / changed) or the removed line. */
+  text: string;
+  /** For a changed line, the old line it replaced. */
+  prevText?: string;
+  /** 1-based line number in the current response, when it has one. */
+  line?: number;
+  /** 1-based line number in the previous response, when it has one. */
+  prevLine?: number;
+}
+
+export interface DiffResult {
+  added: number;
+  removed: number;
+  changed: number;
+  lines: DiffLine[];
+  truncated: boolean;
+}
+
+const MAX_DIFF_LINES = 200;
+const MAX_DIFF_CELLS = 250_000;
+
+/** Diff two response bodies. Never throws. */
+export function diffResponses(previousBody: string, currentBody: string): DiffResult {
+  const prevLines = prettyPrint(previousBody).split('\n');
+  const curLines = prettyPrint(currentBody).split('\n');
+  // Trim the common prefix and suffix — only the middle can differ.
+  let start = 0;
+  while (start < prevLines.length && start < curLines.length && prevLines[start] === curLines[start]) { start++; }
+  let endPrev = prevLines.length - 1;
+  let endCur = curLines.length - 1;
+  while (endPrev >= start && endCur >= start && prevLines[endPrev] === curLines[endCur]) { endPrev--; endCur--; }
+  const midPrev = prevLines.slice(start, endPrev + 1);
+  const midCur = curLines.slice(start, endCur + 1);
+
+  // Longest-common-subsequence script over the middles ('same' /
+  // 'removed' / 'added'). Guarded: when the table would be huge, skip
+  // the LCS and treat the whole middle as removed + added.
+  type Op = 'same' | 'removed' | 'added';
+  const ops: Op[] = [];
+  if (midPrev.length * midCur.length <= MAX_DIFF_CELLS) {
+    const m = midPrev.length;
+    const n = midCur.length;
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midPrev[i] === midCur[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midPrev[i] === midCur[j]) { ops.push('same'); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push('removed'); i++; }
+      else { ops.push('added'); j++; }
+    }
+    while (i < m) { ops.push('removed'); i++; }
+    while (j < n) { ops.push('added'); j++; }
+  } else {
+    for (let i = 0; i < midPrev.length; i++) { ops.push('removed'); }
+    for (let j = 0; j < midCur.length; j++) { ops.push('added'); }
+  }
+
+  // Walk the script into raw removed/added entries with line numbers.
+  const raw: DiffLine[] = [];
+  let mi = 0;
+  let mj = 0;
+  let p = start;
+  let c = start;
+  for (const op of ops) {
+    if (op === 'same') { mi++; mj++; p++; c++; continue; }
+    if (op === 'removed') { raw.push({ kind: 'removed', text: midPrev[mi], prevLine: p + 1 }); mi++; p++; }
+    else { raw.push({ kind: 'added', text: midCur[mj], line: c + 1 }); mj++; c++; }
+  }
+  // Merge a run of removed lines followed by a run of added lines into
+  // changed pairs — the usual way a diff shows an edited block. Any
+  // leftover removed/added lines stay as they are.
+  const merged: DiffLine[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i].kind === 'removed') {
+      let j = i;
+      while (j < raw.length && raw[j].kind === 'removed') { j++; }
+      const removed = raw.slice(i, j);
+      let k = j;
+      while (k < raw.length && raw[k].kind === 'added') { k++; }
+      const added = raw.slice(j, k);
+      const paired = Math.min(removed.length, added.length);
+      for (let t = 0; t < paired; t++) {
+        merged.push({ kind: 'changed', text: added[t].text, prevText: removed[t].text, line: added[t].line, prevLine: removed[t].prevLine });
+      }
+      for (let t = paired; t < removed.length; t++) { merged.push(removed[t]); }
+      for (let t = paired; t < added.length; t++) { merged.push(added[t]); }
+      i = k;
+    } else {
+      merged.push(raw[i]);
+      i++;
+    }
+  }
+  // Diff lines are capped at 200 — when there are more, truncated is
+  // true and the counts cover only the lines returned.
+  const truncated = merged.length > MAX_DIFF_LINES;
+  const lines = truncated ? merged.slice(0, MAX_DIFF_LINES) : merged;
+  return {
+    added: lines.filter((l) => l.kind === 'added').length,
+    removed: lines.filter((l) => l.kind === 'removed').length,
+    changed: lines.filter((l) => l.kind === 'changed').length,
+    lines,
+    truncated,
+  };
 }

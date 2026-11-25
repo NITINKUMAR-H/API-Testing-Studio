@@ -19,8 +19,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </style>
 </head>
 <body>
-<h2>ApiDiya <span class="small">v0.3.3</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<h2>ApiDiya <span class="small">v0.3.4</span></h2>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -29,6 +29,10 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <label class="small">Variables for this environment (one per line, key=value):</label>
 <textarea id="envVars"></textarea>
 <button id="saveEnv">Save environment variables</button>
+
+<h3>Captured variables</h3>
+<p class="small">Values captured from responses — usable as {{name}} in any later request. A captured value wins over an environment value with the same name. Values are stored in your operating system's keychain, never in saved requests or history, and only the first 4 characters are shown here.</p>
+<div id="capturedVars"></div>
 
 <h3>Collections</h3>
 <div class="row"><input id="newColName" placeholder="New collection name"><button id="newCol">Create</button></div>
@@ -39,6 +43,9 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div class="row">
 <select id="method"><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option></select>
 <select id="saveCol"></select>
+</div>
+<div class="row">
+<select id="reqKind"><option value="rest">REST</option><option value="graphql">GraphQL</option></select>
 </div>
 <input id="url" placeholder="{{baseUrl}}/users">
 <label class="small">Auth</label>
@@ -51,8 +58,22 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <textarea id="headers" placeholder="Content-Type: application/json"></textarea>
 <label class="small">Query params (one per line, key=value)</label>
 <textarea id="query" placeholder="search=sample"></textarea>
+<div id="restBodyBox">
 <label class="small">Body (JSON / raw — sent as data only, never executed)</label>
 <textarea id="body" placeholder="{}"></textarea>
+</div>
+<div id="graphqlBox" style="display:none">
+<label class="small">GraphQL query (or mutation) — sent as {"query": ..., "variables": ...} to the URL above</label>
+<textarea id="graphqlQuery" placeholder="query { users { id name } }" style="min-height:80px"></textarea>
+<label class="small">Variables (a JSON object, optional)</label>
+<textarea id="graphqlVariables" placeholder='{"id": 1}'></textarea>
+<div><button id="fetchSchema" class="secondary">Fetch schema (introspection)</button></div>
+<div id="schemaResult" class="small"></div>
+</div>
+<label class="small">Auto-capture after every send (optional — take a value from the response and use it as a {{variable}} in later requests; stored in your OS keychain)</label>
+<div class="row"><input id="capturePath" placeholder="JSON path, e.g. $.token"><input id="captureVar" placeholder="Variable name, e.g. token"></div>
+<div><button id="removeCaptureRule" class="secondary">Remove auto-capture rule</button></div>
+<div id="captureRuleStatus" class="small"></div>
 <div>
 <button id="send">Send</button><button id="saveReq" class="secondary">Save</button>
 <button id="dupReq" class="secondary">Duplicate</button><button id="delReq" class="secondary">Delete</button>
@@ -71,6 +92,13 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <pre id="respBody"></pre>
 <pre id="respHeaders"></pre>
 <button id="copyResp" class="secondary">Copy response body</button>
+<button id="compareResp" class="secondary">Compare with previous response</button>
+<div id="diffResult"></div>
+<div id="trendBox"></div>
+<label class="small">Capture a value from this response as a {{variable}} (stored in your OS keychain — only the first 4 characters are shown)</label>
+<div class="row"><input id="capPath" placeholder="JSON path, e.g. $.token"><input id="capName" placeholder="Variable name, e.g. token"></div>
+<button id="captureBtn" class="secondary">Capture as variable</button>
+<div id="captureResult" class="small"></div>
 
 <h3>History</h3>
 <button id="clearHist" class="secondary">Clear history</button>
@@ -173,7 +201,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div id="sseLog"></div>
 
 <h3>MCP server (for AI agents)</h3>
-<p class="small">Exposes your collections as 15 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, get the last response, import OpenAPI, generate tests, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
+<p class="small">Exposes your collections as 16 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, send a GraphQL query, get the last response, import OpenAPI, generate tests, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
 <div class="row"><input id="mcpPort" value="3102"><button id="startMcp">Start MCP server</button><button id="stopMcp" class="secondary">Stop</button></div>
 <div id="mcpStatus" class="small">MCP server stopped.</div>
 <label class="small">MCP host config (Streamable HTTP)</label>
@@ -190,11 +218,42 @@ let suiteExplainSeq = 0, lastRegressionResult = null;
 const $ = (id) => document.getElementById(id);
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function currentRequest(){
+  const capPath = $('capturePath').value.trim(), capVar = $('captureVar').value.trim();
   return { id: currentId, name: $('reqName').value || 'Untitled Request', method: $('method').value,
     url: $('url').value, headersText: $('headers').value, queryText: $('query').value,
     authType: $('authType').value, authValue: $('authValue').value, authKeyName: $('authKeyName').value,
     body: $('body').value, collectionId: $('saveCol').value, assertions: currentAssertions,
-    jsonSchema: $('jsonSchema').value || undefined };
+    jsonSchema: $('jsonSchema').value || undefined,
+    kind: $('reqKind').value, graphqlQuery: $('graphqlQuery').value, graphqlVariables: $('graphqlVariables').value,
+    captureRule: (capPath && capVar) ? { jsonPath: capPath, variable: capVar } : undefined };
+}
+// v0.3.4: GraphQL requests show the Query + Variables boxes instead of
+// the REST body box, and always POST. The host enforces POST too, so a
+// saved GraphQL request sent any other way still goes out as POST.
+function setKind(){
+  const gql = $('reqKind').value === 'graphql';
+  $('graphqlBox').style.display = gql ? '' : 'none';
+  $('restBodyBox').style.display = gql ? 'none' : '';
+  if (gql) { $('method').value = 'POST'; }
+}
+// v0.3.4: response-time trend for the selected request. The host keeps
+// the entries; this only presents them. Under 2 runs there is no trend
+// to report, so it says so instead of inventing one.
+function trendHtml(entries){
+  if (!entries || entries.length === 0) return '';
+  const times = entries.map(e => e.ms);
+  const fastest = Math.min.apply(null, times), slowest = Math.max.apply(null, times);
+  const avg = Math.round(times.reduce((a, b) => a + b, 0) / times.length);
+  let verdict = '';
+  if (entries.length < 2) {
+    verdict = 'Not enough data for a trend yet — send this request once more.';
+  } else {
+    const prev = entries[entries.length - 2].ms, latest = entries[entries.length - 1].ms;
+    const pct = prev === 0 ? (latest === 0 ? 0 : 100) : Math.round(((latest - prev) / prev) * 100);
+    const word = Math.abs(pct) < 10 ? 'about the same as' : (pct > 0 ? 'slower than' : 'faster than');
+    verdict = 'Latest run ' + (pct >= 0 ? '+' : '') + pct + '% ' + word + ' the previous run (' + prev + 'ms → ' + latest + 'ms).';
+  }
+  return '<p class="small"><b>Response time</b> (' + entries.length + ' run' + (entries.length === 1 ? '' : 's') + '): fastest ' + fastest + 'ms · slowest ' + slowest + 'ms · average ' + avg + 'ms.<br>' + verdict + '</p>';
 }
 // v0.3.2: render a breaking-change result. Only called when the request
 // has a saved schema (the host sends null otherwise), so nothing shows
@@ -220,6 +279,15 @@ function render(){
   const env = state.environments.find(e => e.id === state.activeEnvId);
   $('envVars').value = env ? Object.entries(env.variables).map(([k,v]) => k + '=' + v).join('\n') : '';
   $('saveCol').innerHTML = state.collections.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  // v0.3.4: captured variables — name + masked preview only. The values
+  // live in the OS keychain and are never sent to this panel.
+  $('capturedVars').innerHTML = (state.capturedVariables || []).map(v =>
+    '<div class="item"><b>' + esc(v.name) + '</b> = ' + esc(v.preview) +
+    ' <span class="small">from ' + esc(v.source) + ' · ' + esc(v.at) + '</span> ' +
+    '<button class="secondary" onclick="delCaptured(\'' + esc(v.name) + '\')">Delete</button></div>').join('')
+    || '<p class="small">No captured variables yet — capture one from a response below, or set an auto-capture rule on a request.</p>';
+  // v0.3.4: response-time trend for the request currently in the builder.
+  $('trendBox').innerHTML = trendHtml(currentId && state.responseTimes ? state.responseTimes[currentId] : null);
   $('collections').innerHTML = state.collections.map(c =>
     '<div class="col">' + esc(c.name) + ' <button class="secondary" onclick="delCol(\'' + c.id + '\')">Delete</button></div>' +
     c.requests.map(r => '<div class="item" onclick="loadReq(\'' + c.id + '\',\'' + r.id + '\')">' + esc(r.method) + ' ' + esc(r.name) + '</div>').join('')
@@ -265,11 +333,23 @@ window.loadReq = (colId, reqId) => {
   $('headers').value = r.headersText; $('query').value = r.queryText; $('authType').value = r.authType;
   $('authValue').value = ''; $('authKeyName').value = r.authKeyName || 'X-API-Key'; $('body').value = r.body;
   $('saveCol').value = colId;
+  // v0.3.4: GraphQL kind + query/variables + the auto-capture rule.
+  $('reqKind').value = r.kind || 'rest';
+  $('graphqlQuery').value = r.graphqlQuery || ''; $('graphqlVariables').value = r.graphqlVariables || '';
+  $('capturePath').value = (r.captureRule && r.captureRule.jsonPath) || '';
+  $('captureVar').value = (r.captureRule && r.captureRule.variable) || '';
+  $('captureRuleStatus').textContent = '';
+  setKind();
   currentAssertions = r.assertions ? r.assertions.slice() : [];
   $('jsonSchema').value = r.jsonSchema || '';
   $('breakingResult').innerHTML = '';
+  $('diffResult').innerHTML = '';
+  $('captureResult').textContent = '';
+  $('schemaResult').textContent = '';
   renderAssertions();
+  render();
 };
+window.delCaptured = (name) => vscode.postMessage({ type: 'deleteCapturedVariable', name });
 window.delCol = (id) => vscode.postMessage({ type: 'deleteCollection', id });
 window.rerun = (id) => vscode.postMessage({ type: 'rerunHistory', id });
 window.runSuite = (id) => vscode.postMessage({ type: 'runSuite', id });
@@ -352,11 +432,16 @@ $('importBtn').onclick = () => vscode.postMessage({ type: 'importCollection', te
 $('addMock').onclick = () => vscode.postMessage({ type: 'addMock', mock: { method: $('mockMethod').value, path: $('mockPath').value, status: $('mockStatusCode').value, body: $('mockBody').value } });
 $('startMock').onclick = () => vscode.postMessage({ type: 'startMock', port: $('mockPort').value });
 $('stopMock').onclick = () => vscode.postMessage({ type: 'stopMock' });
+$('reqKind').onchange = () => setKind();
+$('fetchSchema').onclick = () => { $('schemaResult').textContent = 'Asking the endpoint for its schema…'; vscode.postMessage({ type: 'fetchGraphqlSchema', url: $('url').value }); };
+$('captureBtn').onclick = () => { $('captureResult').textContent = 'Capturing…'; vscode.postMessage({ type: 'captureVariable', requestId: currentId, jsonPath: $('capPath').value, name: $('capName').value, result: lastResult }); };
+$('compareResp').onclick = () => { $('diffResult').innerHTML = '<p class="small">Comparing the last two responses…</p>'; vscode.postMessage({ type: 'compareResponses', requestId: currentId }); };
+$('removeCaptureRule').onclick = () => { $('capturePath').value = ''; $('captureVar').value = ''; vscode.postMessage({ type: 'saveRequest', request: currentRequest() }); $('captureRuleStatus').textContent = 'Auto-capture rule removed (request saved).'; };
 $('send').onclick = () => vscode.postMessage({ type: 'sendRequest', request: currentRequest() });
 $('saveReq').onclick = () => vscode.postMessage({ type: 'saveRequest', request: currentRequest() });
 $('dupReq').onclick = () => vscode.postMessage({ type: 'duplicateRequest', request: currentRequest() });
 $('delReq').onclick = () => { vscode.postMessage({ type: 'deleteRequest', request: currentRequest() }); currentId = null; };
-$('newReq').onclick = () => { currentId = null; currentAssertions = []; renderAssertions(); $('reqName').value = 'Untitled Request'; $('method').value = 'GET'; $('url').value = '{{baseUrl}}/users'; $('headers').value = ''; $('query').value = ''; $('authType').value = 'none'; $('authValue').value = ''; $('body').value = ''; $('jsonSchema').value = ''; };
+$('newReq').onclick = () => { currentId = null; currentAssertions = []; renderAssertions(); $('reqName').value = 'Untitled Request'; $('method').value = 'GET'; $('url').value = '{{baseUrl}}/users'; $('headers').value = ''; $('query').value = ''; $('authType').value = 'none'; $('authValue').value = ''; $('body').value = ''; $('jsonSchema').value = ''; $('reqKind').value = 'rest'; $('graphqlQuery').value = ''; $('graphqlVariables').value = ''; $('capturePath').value = ''; $('captureVar').value = ''; setKind(); render(); };
 $('newCol').onclick = () => { if ($('newColName').value.trim()) vscode.postMessage({ type: 'newCollection', name: $('newColName').value.trim() }); };
 $('saveEnv').onclick = () => vscode.postMessage({ type: 'saveEnvVars', envId: $('envSelect').value, varsText: $('envVars').value });
 $('envSelect').onchange = () => vscode.postMessage({ type: 'setActiveEnv', envId: $('envSelect').value });
@@ -445,6 +530,32 @@ window.addEventListener('message', (e) => {
       : (m.error || 'Could not save the regression test.');
   }
   if (m.type === 'regressionResult') { lastRegressionResult = m; fillRegressionResult(m); }
+  // v0.3.4: capture result, GraphQL schema, and the response diff.
+  if (m.type === 'captureResult') {
+    $('captureResult').textContent = m.ok
+      ? '✓ Captured {{' + m.name + '}} — the value is in the OS keychain, shown as ' + m.preview + '. Use it as {{' + m.name + '}} in any later request.'
+      : (m.error || 'Could not capture that value.');
+  }
+  if (m.type === 'graphqlSchemaResult') {
+    $('schemaResult').innerHTML = !m.ok ? esc(m.error || 'Introspection failed.')
+      : (m.types.length === 0 ? 'The endpoint answered but listed no types.'
+        : '✓ Schema found — ' + m.count + ' type(s): ' + m.types.map(t => esc(t)).join(', '));
+  }
+  if (m.type === 'diffResult') {
+    if (!m.ok) { $('diffResult').innerHTML = '<p class="small">' + esc(m.error || 'Nothing to compare yet.') + '</p>'; }
+    else {
+      const d = m.diff;
+      const total = d.added + d.removed + d.changed;
+      const lineHtml = d.lines.map(l => {
+        if (l.kind === 'changed') return '<div class="small"><span class="warn">~ line ' + (l.line || '?') + ':</span> ' + esc(l.prevText || '') + ' → ' + esc(l.text) + '</div>';
+        if (l.kind === 'added') return '<div class="small"><span class="ok">+ line ' + (l.line || '?') + ':</span> ' + esc(l.text) + '</div>';
+        return '<div class="small"><span class="bad">− line ' + (l.prevLine || '?') + ':</span> ' + esc(l.text) + '</div>';
+      }).join('');
+      $('diffResult').innerHTML = '<p><b>' + total + ' line' + (total === 1 ? '' : 's') + ' changed: ' + d.added + ' added, ' + d.removed + ' removed, ' + d.changed + ' changed</b>' +
+        (d.truncated ? ' (first 200 diff lines shown)' : '') + '</p>' +
+        '<p class="small">Status ' + m.prevStatus + ' (' + m.prevMs + 'ms) → ' + m.curStatus + ' (' + m.curMs + 'ms)</p>' + lineHtml;
+    }
+  }
   if (m.type === 'exportResult') {
     if (m.error) { $('importResult').textContent = m.error; }
     else {

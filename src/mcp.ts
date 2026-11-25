@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.3.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.4.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -9,7 +9,8 @@
 //
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
 // the 2 earlier extras (list requests, send one-off request), the v0.3.2
-// breaking-change check, and the v0.3.3 report + OpenAPI exports: 15 in total.
+// breaking-change check, the v0.3.3 report + OpenAPI exports, and the
+// v0.3.4 GraphQL send: 16 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
@@ -57,6 +58,7 @@ export interface McpContext {
   listCollections(): McpCollectionSummary[];
   sendRequest(requestId: string): Promise<McpSendResult>;
   sendCustom(method: string, url: string, headersText: string, body: string): Promise<McpSendResult>;
+  sendGraphql(url: string, query: string, variablesText?: string): Promise<McpSendResult>;
   createRequest(collectionId: string, name: string, method: string, url: string, headersText: string, body: string): Promise<{ id: string } | { error: string }>;
   saveRequest(input: McpRequestInput): Promise<{ id: string } | { error: string }>;
   getLastResponse(requestId: string): McpLastResponse | null;
@@ -169,6 +171,17 @@ const TOOLS = [
     name: 'apidiya_export_openapi',
     description: 'Export a collection (by collection id or name) as an OpenAPI 3 JSON document: paths from request URLs, operations by method, query and path parameters, request bodies from saved JSON bodies, and the last observed status next to the generic 200 response. No auth or headers are exported, so no secret can leak.',
     inputSchema: { type: 'object', properties: { collectionId: { type: 'string' } }, required: ['collectionId'] },
+  },
+  {
+    name: 'apidiya_send_graphql',
+    description: 'Send a one-off GraphQL query or mutation to an endpoint URL: posts {"query","variables"} as JSON and returns the status and body. Variables is a JSON object as text, optional. Environment and captured variables are substituted into the URL, query and variables first. A GraphQL errors array in the body is returned as-is — check it, since the HTTP status can be 200 even when the query failed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' }, query: { type: 'string' }, variables: { type: 'string' },
+      },
+      required: ['url', 'query'],
+    },
   },
 ];
 
@@ -321,6 +334,14 @@ export async function handleMcpMessage(
           const r = ctx.exportOpenApi(String(args.collectionId || ''));
           if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
           return respond(textResult(r.text));
+        }
+        if (name === 'apidiya_send_graphql') {
+          const r = await ctx.sendGraphql(
+            String(args.url || ''), String(args.query || ''),
+            args.variables !== undefined ? String(args.variables) : undefined,
+          );
+          if (r.error) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(`Status: ${r.status} ${r.statusText || ''}\n\n${r.bodyText || ''}`));
         }
         return fail(-32602, `Unknown tool: ${name}`);
       }

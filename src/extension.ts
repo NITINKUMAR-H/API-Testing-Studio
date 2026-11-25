@@ -3,14 +3,17 @@ import * as http from 'http';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
-  ApiCollection, ApiRequest, Assertion, BreakingChangeResult, Environment, HistoryEntry, HttpResult,
-  MockEndpoint, RegressionTest, RequestTestResult, SseParser, TestRun, TestSuite, buildFinalUrl,
-  buildHeaders, buildRegressionEntry, checkBreakingChangesAgainstSchema, countSchemaProperties,
-  evaluateAssertions, evaluateJsonSchemaAssertion, evaluateRegressionSnapshot, exportCollectionOpenApi,
-  exportTestReportMarkdown, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet,
-  inferSchemaFromValue, newId, parseCurlCommand, parseDataRows, parseHeaders, parseImportedCollections,
-  prettyPrint, redactHeaders, seedCollections, seedEnvironments, sendHttp, substituteVariables,
-  validateResponseAgainstSchema,
+  ApiCollection, ApiRequest, Assertion, BreakingChangeResult, DiffResult, Environment, HistoryEntry, HttpResult,
+  MockEndpoint, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
+  buildGraphqlBody, buildHeaders, buildRegressionEntry, checkBreakingChangesAgainstSchema,
+  countSchemaProperties, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
+  evaluateRegressionSnapshot, exportCollectionOpenApi, exportTestReportMarkdown, extractJsonPathValue,
+  findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
+  inferSchemaFromValue, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
+  parseHeaders, parseImportedCollections, parseIntrospectionTypes, prettyPrint, redactHeaders,
+  seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
+  validateResponseAgainstSchema, appendResponseTimeEntry,
+  GRAPHQL_INTROSPECTION_QUERY,
 } from './api';
 import {
   DEFAULT_MODEL, DEFAULT_OLLAMA_URL, OllamaSettings,
@@ -29,7 +32,16 @@ interface State {
   mocks: MockEndpoint[];
   // v0.3.3: regression tests — snapshots of requests that failed once.
   regressionTests: RegressionTest[];
+  // v0.3.4: captured variables — metadata only (name, source, masked
+  // preview). The VALUES live in the OS keychain, never in this state.
+  capturedVariables: CapturedVariableMeta[];
+  // v0.3.4: response-time history per request id. Just {ms, status, at}
+  // — no bodies, no headers. 20 entries per request, 500 total.
+  responseTimes: Record<string, ResponseTimeEntry[]>;
 }
+
+/** Metadata for one captured variable. The value itself is in the keychain; preview is first 4 chars + •••. */
+export interface CapturedVariableMeta { name: string; source: string; at: string; preview: string; }
 
 const MAX_HISTORY = 100;
 
@@ -51,7 +63,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // v0.2.5: last response per saved request id (in memory only), for the
   // MCP apidiya_get_response / apidiya_generate_tests / apidiya_explain_failure
   // tools. Bodies are stored as received; tool output truncates them.
-  private lastResponses = new Map<string, { result?: HttpResult; error?: string }>();
+  // v0.3.4: previousResult keeps the response before the last one, so the
+  // sidebar can diff the last two responses. In-memory only, same cap.
+  private lastResponses = new Map<string, { result?: HttpResult; error?: string; previousResult?: HttpResult }>();
   constructor(private readonly context: vscode.ExtensionContext, private state: State) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -96,6 +110,63 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     return env ? env.variables : {};
   }
 
+  // v0.3.4: captured values live in the OS keychain (never in state),
+  // keyed apidiya.captured.<name>. The sidebar shows only the masked
+  // preview from the metadata. A captured value wins over an environment
+  // value with the same name; a data-driven row value wins over both.
+  private capturedKey(name: string): string { return `apidiya.captured.${name}`; }
+
+  private async capturedVarValues(): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const meta of this.state.capturedVariables) {
+      try {
+        const value = await this.context.secrets.get(this.capturedKey(meta.name));
+        if (value !== undefined) { out[meta.name] = value; }
+      } catch { /* keychain unavailable: that variable stays unset */ }
+    }
+    return out;
+  }
+
+  private async varsFor(extraVars: Record<string, string> = {}): Promise<Record<string, string>> {
+    return { ...this.envVars(), ...(await this.capturedVarValues()), ...extraVars };
+  }
+
+  /** Store one captured value: secret in the keychain, metadata (with masked preview) in state. */
+  private async storeCapturedValue(name: string, value: string, source: string): Promise<void> {
+    try { await this.context.secrets.store(this.capturedKey(name), value); } catch { return; }
+    const meta: CapturedVariableMeta = {
+      name, source, at: new Date().toISOString(), preview: maskCapturedValue(value),
+    };
+    const existing = this.state.capturedVariables.find((v) => v.name === name);
+    if (existing) { Object.assign(existing, meta); } else { this.state.capturedVariables.unshift(meta); }
+    this.state.capturedVariables = this.state.capturedVariables.slice(0, 50);
+    await this.save();
+  }
+
+  // v0.3.4: run a request's auto-capture rule after a send. A missing
+  // path or an unreadable keychain is silent — a capture is a bonus, not
+  // a failure of the send itself.
+  private async applyAutoCapture(req: ApiRequest, result: HttpResult): Promise<void> {
+    const rule = req.captureRule;
+    if (!rule || !rule.variable || !rule.jsonPath) { return; }
+    if (!isValidVariableName(rule.variable)) { return; }
+    const extracted = extractJsonPathValue(result.bodyText, rule.jsonPath);
+    if (!extracted.found || extracted.text === undefined) { return; }
+    await this.storeCapturedValue(rule.variable, extracted.text, `${req.name || 'request'} (${rule.jsonPath})`);
+  }
+
+  // v0.3.4: response-time history. One entry per successful HTTP send
+  // (any status — a 500 still took time). 20 per request, 500 total,
+  // oldest entries dropped first.
+  private recordResponseTime(requestId: string | undefined, result: HttpResult): void {
+    if (!requestId) { return; }
+    this.state.responseTimes[requestId] = appendResponseTimeEntry(
+      this.state.responseTimes[requestId] || [],
+      { ms: result.timeMs, status: result.status, at: new Date().toISOString() },
+    );
+    trimResponseTimesTotal(this.state.responseTimes);
+  }
+
   // v0.2.5: local AI settings (Ollama). Read from workspace configuration;
   // the sidebar edits them. Defaults: localhost Ollama, llama3.1:8b.
   private aiSettings(): OllamaSettings {
@@ -112,7 +183,10 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       const first = this.lastResponses.keys().next().value;
       if (first) { this.lastResponses.delete(first); }
     }
-    this.lastResponses.set(id, entry);
+    // v0.3.4: the response being replaced becomes the previous one, so
+    // the sidebar can diff the last two responses.
+    const prev = this.lastResponses.get(id);
+    this.lastResponses.set(id, { ...entry, previousResult: prev?.result });
   }
 
   // v0.3.2: breaking-change detection. Only runs when the request has a
@@ -165,18 +239,45 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     try { await this.context.secrets.store(this.secretKey(id), value); } catch { /* keychain unavailable: send still works from the builder value */ }
   }
 
-  private async recordAndSend(method: ApiRequest['method'], url: string, headersText: string, queryText: string, body: string, auth: Pick<ApiRequest, 'authType' | 'authValue' | 'authKeyName'>, storeAsId?: string): Promise<void> {
-    const request: ApiRequest = {
-      id: newId('tmp'), name: '', method, url, headersText, queryText,
-      authType: auth.authType, authValue: auth.authValue, authKeyName: auth.authKeyName,
-      body, collectionId: '',
+  private async recordAndSend(request: ApiRequest, storeAsId?: string): Promise<void> {
+    const vars = await this.varsFor();
+    const substituted: ApiRequest = {
+      ...request,
+      url: substituteVariables(request.url, vars),
+      headersText: substituteVariables(request.headersText, vars),
+      queryText: substituteVariables(request.queryText, vars),
+      body: substituteVariables(request.body, vars),
+      graphqlQuery: request.graphqlQuery ? substituteVariables(request.graphqlQuery, vars) : undefined,
+      graphqlVariables: request.graphqlVariables ? substituteVariables(request.graphqlVariables, vars) : undefined,
     };
-    const finalUrl = buildFinalUrl(url, this.envVars(), queryText);
-    const headers = buildHeaders(request);
+    // v0.3.4: a GraphQL request always POSTs {"query","variables"} as JSON.
+    let method = substituted.method;
+    let body: string | undefined = substituted.body;
+    if (substituted.kind === 'graphql') {
+      method = 'POST';
+      try { body = buildGraphqlBody(substituted.graphqlQuery || '', substituted.graphqlVariables); }
+      catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.view?.webview.postMessage({ type: 'response', error: message });
+        return;
+      }
+      if (!parseHeaders(substituted.headersText).some((h) => h.key.toLowerCase() === 'content-type')) {
+        substituted.headersText = substituted.headersText
+          ? `${substituted.headersText}\nContent-Type: application/json`
+          : 'Content-Type: application/json';
+      }
+    }
+    const finalUrl = buildFinalUrl(substituted.url, vars, substituted.queryText);
+    const headers = buildHeaders(substituted);
     const started = Date.now();
     try {
       const result = await sendHttp(method, finalUrl, headers, body);
       this.recordLastResponse(storeAsId, { result });
+      this.recordResponseTime(storeAsId, result);
+      const saved = storeAsId ? this.findRequest(storeAsId) : undefined;
+      // v0.3.4: the auto-capture rule on the saved request wins; the
+      // builder's rule (possibly not yet saved) is the fallback.
+      await this.applyAutoCapture(saved || substituted, result);
       this.state.history.push({
         id: newId('hist'), method, url: finalUrl, status: result.status,
         durationMs: Date.now() - started, executedAt: new Date().toISOString(),
@@ -185,7 +286,6 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       this.trimHistory();
       await this.save();
       // v0.3.2: breaking-change detection on the saved request's schema.
-      const saved = storeAsId ? this.findRequest(storeAsId) : undefined;
       const breaking = saved ? this.breakingCheckFor(saved, result) : null;
       this.view?.webview.postMessage({ type: 'response', result, prettyBody: prettyPrint(result.bodyText), breaking });
       this.postState();
@@ -208,19 +308,38 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     const withAuth = await this.authFor(request);
     // v0.3.0: data-driven rows substitute {{variables}} into the URL,
     // headers, query params and body, on top of the active environment.
-    const vars = { ...this.envVars(), ...extraVars };
+    // v0.3.4: captured variables sit between the environment and the row
+    // values — captured wins over the environment, the row wins over both.
+    const vars = await this.varsFor(extraVars);
     const substituted: ApiRequest = {
       ...withAuth,
       url: substituteVariables(withAuth.url, vars),
       headersText: substituteVariables(withAuth.headersText, vars),
       queryText: substituteVariables(withAuth.queryText, vars),
       body: substituteVariables(withAuth.body, vars),
+      graphqlQuery: withAuth.graphqlQuery ? substituteVariables(withAuth.graphqlQuery, vars) : undefined,
+      graphqlVariables: withAuth.graphqlVariables ? substituteVariables(withAuth.graphqlVariables, vars) : undefined,
     };
+    // v0.3.4: a GraphQL request always POSTs {"query","variables"} as JSON.
+    let method = substituted.method;
+    let body: string | undefined = substituted.body;
+    if (substituted.kind === 'graphql') {
+      method = 'POST';
+      try { body = buildGraphqlBody(substituted.graphqlQuery || '', substituted.graphqlVariables); }
+      catch (err) { return { error: err instanceof Error ? err.message : String(err) }; }
+      if (!parseHeaders(substituted.headersText).some((h) => h.key.toLowerCase() === 'content-type')) {
+        substituted.headersText = substituted.headersText
+          ? `${substituted.headersText}\nContent-Type: application/json`
+          : 'Content-Type: application/json';
+      }
+    }
     const finalUrl = buildFinalUrl(substituted.url, vars, substituted.queryText);
     const headers = buildHeaders(substituted);
     try {
-      const result = await sendHttp(substituted.method, finalUrl, headers, substituted.body);
+      const result = await sendHttp(method, finalUrl, headers, body);
       this.recordLastResponse(request.id, { result });
+      this.recordResponseTime(request.id, result);
+      await this.applyAutoCapture(request, result);
       return { result };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -248,6 +367,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const details = evaluateAssertions(outcome.result, req.assertions || []);
         const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, req.jsonSchema);
         if (schemaDetail) { details.push(schemaDetail); }
+        // v0.3.4: a GraphQL "errors" array fails the result even on HTTP 200.
+        const gqlDetail = req.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
+        if (gqlDetail) { details.push(gqlDetail); }
         const breaking = this.breakingCheckFor(req, outcome.result);
         results.push({
           requestId: req.id, requestName: req.name, status: outcome.result.status,
@@ -297,6 +419,8 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       authType: entry.authType, authValue: '', authKeyName: entry.authKeyName,
       body: entry.body, collectionId: '',
       assertions: entry.assertions.map((a) => ({ ...a })), jsonSchema: entry.jsonSchema,
+      // v0.3.4: a GraphQL regression test re-sends the same GraphQL body.
+      kind: entry.kind, graphqlQuery: entry.graphqlQuery, graphqlVariables: entry.graphqlVariables,
     };
     if (entry.authType !== 'none' && entry.originalRequestId) {
       try {
@@ -309,9 +433,14 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       return { fixed: false, passed: 0, failed: 0, error: outcome.error, details: [] };
     }
     const evaluated = evaluateRegressionSnapshot(entry, outcome.result);
+    // v0.3.4: a GraphQL "errors" array fails the re-check even on HTTP 200.
+    const details = [...evaluated.details];
+    const gqlDetail = entry.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
+    if (gqlDetail) { details.push(gqlDetail); }
+    const passed = details.filter((d) => d.passed).length;
     return {
-      fixed: evaluated.fixed, passed: evaluated.passed, failed: evaluated.failed,
-      details: evaluated.details.map((d) => ({ passed: d.passed, message: d.message })),
+      fixed: evaluated.fixed && !gqlDetail, passed, failed: details.length - passed,
+      details: details.map((d) => ({ passed: d.passed, message: d.message })),
     };
   }
 
@@ -377,13 +506,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // list tools return ids/names/methods/URLs, and send uses the keychain
   // token exactly as a manual Send would — the tool output is status + body.
   // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
-  // v0.3.2 breaking-change check (13) and the v0.3.3 report + OpenAPI
-  // exports: 15 in total. The AI
+  // v0.3.2 breaking-change check (13), the v0.3.3 report + OpenAPI
+  // exports (15) and the v0.3.4 GraphQL send (16). The AI
   // tools call the same local Ollama helpers as the sidebar; when Ollama
   // is down they fall back to the rule-based versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.3',
+      version: '0.3.4',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -406,6 +535,29 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const headers = buildHeaders(request);
         try {
           const result = await sendHttp(m, finalUrl, headers, body);
+          return { status: result.status, statusText: result.statusText, bodyText: result.bodyText };
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      // v0.3.4: send a one-off GraphQL query. The query and variables
+      // substitute environment + captured variables, exactly like a
+      // sidebar send; the body is {"query","variables"} as JSON. Tool
+      // output is status + body, never a secret.
+      sendGraphql: async (url, query, variablesText) => {
+        if (!url.trim()) { return { error: 'url is required' }; }
+        if (!query.trim()) { return { error: 'query is required' }; }
+        const vars = await this.varsFor();
+        let body: string;
+        try {
+          body = buildGraphqlBody(
+            substituteVariables(query, vars),
+            variablesText ? substituteVariables(variablesText, vars) : undefined,
+          );
+        } catch (err) { return { error: err instanceof Error ? err.message : String(err) }; }
+        const finalUrl = buildFinalUrl(substituteVariables(url, vars), vars, '');
+        try {
+          const result = await sendHttp('POST', finalUrl, [{ key: 'Content-Type', value: 'application/json' }], body);
           return { status: result.status, statusText: result.statusText, bodyText: result.bodyText };
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
@@ -642,7 +794,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         break;
       case 'sendRequest':
         if (request) {
-          await this.recordAndSend(request.method, request.url, request.headersText, request.queryText, request.body, request, request.id);
+          await this.recordAndSend(request, request.id);
         }
         break;
       case 'saveRequest': {
@@ -737,7 +889,10 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         // their auth re-entered in the builder before sending.
         const entry = this.state.history.find((h) => h.id === msg.id);
         if (entry) {
-          await this.recordAndSend(entry.method, entry.url, '', '', '', { authType: 'none', authValue: '', authKeyName: 'X-API-Key' });
+          await this.recordAndSend({
+            id: newId('tmp'), name: '', method: entry.method, url: entry.url, headersText: '', queryText: '',
+            authType: 'none', authValue: '', authKeyName: 'X-API-Key', body: '', collectionId: '',
+          });
         }
         break;
       }
@@ -763,6 +918,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           const details = evaluateAssertions(outcome.result, (request as ApiRequest & { assertions?: Assertion[] }).assertions || []);
           const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, request.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
+          // v0.3.4: a GraphQL "errors" array fails the result even on HTTP 200.
+          const gqlDetail = request.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
+          if (gqlDetail) { details.push(gqlDetail); }
           const breaking = this.breakingCheckFor(request, outcome.result);
           this.view?.webview.postMessage({
             type: 'testResult', requestId: request.id, requestName: request.name,
@@ -985,6 +1143,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         if (result) {
           const schemaDetail = evaluateJsonSchemaAssertion(result, req.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
+          // v0.3.4: a GraphQL "errors" array is part of the failure, even on HTTP 200.
+          const gqlDetail = req.kind === 'graphql' ? graphqlErrorDetail(result) : null;
+          if (gqlDetail) { details.push(gqlDetail); }
         }
         const entry = buildRegressionEntry(req, result, error, details);
         this.state.regressionTests.unshift(entry);
@@ -1030,6 +1191,94 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           if (last?.result) { lastStatuses[r.id] = last.result.status; }
         }
         this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exportCollectionOpenApi(col, lastStatuses), copy: true });
+        break;
+      }
+      // --- v0.3.4: GraphQL schema, response chaining, compare -----------
+      // captureVariable: take a JSON path of the last response and store
+      // its value in the OS keychain under the variable name. The value
+      // is never put in state — only a masked preview travels with the
+      // metadata, so the sidebar can show "abcd•••" without ever holding
+      // the token. deleteCapturedVariable removes the keychain secret too.
+      case 'captureVariable': {
+        const jsonPath = String(msg.jsonPath || '').trim();
+        const name = String(msg.name || '').trim();
+        if (!jsonPath || !name) {
+          this.view?.webview.postMessage({ type: 'captureResult', ok: false, error: 'Type a JSON path and a variable name first.' });
+          break;
+        }
+        if (!isValidVariableName(name)) {
+          this.view?.webview.postMessage({ type: 'captureResult', ok: false, error: 'Variable names may only contain letters, numbers, _ . and - (so {{name}} can be substituted).' });
+          break;
+        }
+        const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+        const saved = requestId ? this.findRequest(requestId) : undefined;
+        const postedResult = msg.result as HttpResult | undefined;
+        const last = saved ? this.lastResponses.get(saved.id) : undefined;
+        const result = postedResult ?? last?.result;
+        if (!result) {
+          this.view?.webview.postMessage({ type: 'captureResult', ok: false, error: 'No response yet — send the request first, then capture from it.' });
+          break;
+        }
+        const extracted = extractJsonPathValue(result.bodyText, jsonPath);
+        if (!extracted.found || extracted.text === undefined) {
+          this.view?.webview.postMessage({ type: 'captureResult', ok: false, error: `No value at ${jsonPath} in the last response.` });
+          break;
+        }
+        await this.storeCapturedValue(name, extracted.text, `${saved?.name || 'last response'} (${jsonPath})`);
+        this.postState();
+        this.view?.webview.postMessage({ type: 'captureResult', ok: true, name, preview: maskCapturedValue(extracted.text) });
+        break;
+      }
+      case 'deleteCapturedVariable': {
+        const name = String(msg.name || '');
+        this.state.capturedVariables = this.state.capturedVariables.filter((v) => v.name !== name);
+        try { await this.context.secrets.delete(this.capturedKey(name)); } catch { /* keychain unavailable: metadata is gone anyway */ }
+        await this.save();
+        this.postState();
+        break;
+      }
+      // fetchGraphqlSchema: send the standard introspection query to the
+      // endpoint and report the type names found (100 at most). An
+      // endpoint that refuses introspection gets a plain message, not a crash.
+      case 'fetchGraphqlSchema': {
+        const endpoint = String(msg.url || '').trim();
+        if (!endpoint) {
+          this.view?.webview.postMessage({ type: 'graphqlSchemaResult', ok: false, error: 'Type the GraphQL endpoint URL first.' });
+          break;
+        }
+        const vars = await this.varsFor();
+        const finalUrl = buildFinalUrl(substituteVariables(endpoint, vars), vars, '');
+        try {
+          const result = await sendHttp('POST', finalUrl, [{ key: 'Content-Type', value: 'application/json' }], JSON.stringify({ query: GRAPHQL_INTROSPECTION_QUERY }));
+          const parsed = parseIntrospectionTypes(result.bodyText);
+          if (parsed.error) {
+            this.view?.webview.postMessage({ type: 'graphqlSchemaResult', ok: false, error: parsed.error });
+            break;
+          }
+          this.view?.webview.postMessage({ type: 'graphqlSchemaResult', ok: true, types: parsed.types, count: parsed.types.length });
+        } catch (err) {
+          this.view?.webview.postMessage({ type: 'graphqlSchemaResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        break;
+      }
+      // compareResponses: diff the last two responses of a request from
+      // the in-memory lastResponses map. One response (or none) gets a
+      // plain "nothing to compare yet" instead of an empty diff.
+      case 'compareResponses': {
+        const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+        const last = requestId ? this.lastResponses.get(requestId) : undefined;
+        const current = last?.result;
+        const previous = last?.previousResult;
+        if (!current || !previous) {
+          this.view?.webview.postMessage({ type: 'diffResult', ok: false, error: 'Nothing to compare yet — send this request twice, then compare the last two responses.' });
+          break;
+        }
+        const diff: DiffResult = diffResponses(previous.bodyText, current.bodyText);
+        this.view?.webview.postMessage({
+          type: 'diffResult', ok: true, diff,
+          prevStatus: previous.status, curStatus: current.status,
+          prevMs: previous.timeMs, curMs: current.timeMs,
+        });
         break;
       }
       case 'aiGenerateRequest': {
@@ -1229,6 +1478,7 @@ export function activate(context: vscode.ExtensionContext): void {
       activeEnvId: environments[0].id,
       history: [],
       suites: [], testRuns: [], mocks: [], regressionTests: [],
+      capturedVariables: [], responseTimes: {},
     };
   }
   // Ensure the Custom collection exists even for states seeded earlier.
@@ -1241,6 +1491,9 @@ export function activate(context: vscode.ExtensionContext): void {
   if (!Array.isArray(state.mocks)) { state.mocks = []; }
   // v0.3.3: regression tests for states saved by earlier versions.
   if (!Array.isArray(state.regressionTests)) { state.regressionTests = []; }
+  // v0.3.4: captured variables and response-time history for states saved by earlier versions.
+  if (!Array.isArray(state.capturedVariables)) { state.capturedVariables = []; }
+  if (!state.responseTimes || typeof state.responseTimes !== 'object') { state.responseTimes = {}; }
   const provider = new ApiStudioProvider(context, state);
   context.subscriptions.push(
     { dispose: () => { provider.stopMockServer(); provider.stopMcpServer(); provider.stopSse(); } },

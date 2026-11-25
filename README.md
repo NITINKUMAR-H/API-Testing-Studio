@@ -6,7 +6,7 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.3-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.4-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
 [![Downloads](https://img.shields.io/badge/Downloads-1398-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.3 |
+| **Version** | 0.3.4 |
 | **Downloads** | 1398 on Open VSX (18 Nov 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
@@ -38,14 +38,23 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.3.vsix / apidiya-antigravity-0.3.3.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.4.vsix / apidiya-antigravity-0.3.4.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### Latest: Plain-words failure explanations, smart assertions, regression tests, exports (v0.3.3)
+### Latest: GraphQL, response chaining, response-time trends, response diffs (v0.3.4)
+
+- **GraphQL support:** a request can now be a GraphQL request instead of REST — pick GraphQL in the builder and you get a Query box (query or mutation) and a Variables box (a JSON object) instead of the body box. Sending POSTs `{"query": ..., "variables": ...}` as JSON to the endpoint URL, and the response flows through the same viewer, assertions, history and test runs as REST. **Fetch schema (introspection)** sends the standard introspection query to the same endpoint and lists the type names it finds (100 at most). An endpoint that refuses introspection says so plainly. A response with a GraphQL `errors` array counts as a failed result for assertions and test runs even when the HTTP status is 200 — the failure summary names the first GraphQL error message.
+- **Chain responses into the next request:** after any send, **Capture as variable** takes a JSON path of the last response (e.g. `$.token`, `$.data.user.id`) and a variable name, and that value becomes a `{{variable}}` usable in any later request's URL, headers, query or body. A request can also carry one **auto-capture rule** (JSON path → variable name) that runs automatically after every send of that request; the sidebar shows it and lets you remove it. Captured values win over environment values, and data-driven row values win over both. A captured value is usually a token, so it is stored in your **OS keychain** — never in saved requests, history or test runs — and the sidebar shows only the first 4 characters + •••. The **Captured variables** list has a delete action per variable. Deleting a request deletes its auto-capture rule.
+- **Response-time trends per request:** every send appends one small entry (time, status, moment — no bodies, no headers) to that request's history, 20 entries per request and 500 in total, oldest dropped first. The sidebar shows the fastest, slowest and average time for the selected request, and whether the latest run is slower, faster or about the same as the one before it (a change under 10% counts as about the same). With fewer than 2 runs it says there is not enough data yet instead of inventing a trend.
+- **Compare two responses:** the sidebar keeps the previous response alongside the last one (in memory only), and **Compare with previous response** diffs the last two responses line by line — added, removed and changed lines with their line numbers, capped at 200 diff lines — with the counts ("12 lines changed: 5 added, 4 removed, 3 changed") and the status/time change between the two runs. With only one response it says there is nothing to compare yet.
+- **MCP — 16 tools:** one new tool, `apidiya_send_graphql` (endpoint URL, query string, optional variables as JSON text; sends it the same way the sidebar does and returns the result). Tool results never include secrets.
+- **Honest limits:** GraphQL introspection depends on the server allowing it — many production servers disable it, and ApiDiya says so instead of guessing a schema. Chaining only works with values the response actually contains, and captured tokens live in the OS keychain — clear a captured variable from the list and it is gone from the keychain too. Trends need at least 2 runs before they can say anything about direction. The diff compares only the last two responses and is in-memory — restart the editor and the previous response is gone.
+
+### Plain-words failure explanations, smart assertions, regression tests, exports (v0.3.3)
 
 - **Explain a failed request in plain words — where the failure happened:** every failed result now gets an "Explain this failure" button right under it — a single test result and every failed request inside a suite run. The explanation has exactly three short sections — **What happened**, **Most likely cause**, **Check next** — in plain language, no code, no JSON. It comes from your local Ollama when it answers; when Ollama is unavailable the same three sections come from the rule-based explainer, clearly labelled as such. The sidebar "Explain last failure" button still works as before.
 - **Smart assertions from a sample response:** "Generate from last response" now walks the whole response body — nested objects by dot path (`data.user.email`), array items (`items[0].id`), the content-type header, and one distinctive string — up to 15 assertions, and the sidebar reports how many were created. Only assertion kinds the evaluator can actually check are emitted, so every generated assertion passes against the response it was generated from. Nulls, very long values and duplicate paths are skipped.
@@ -138,7 +147,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.3.vsix / apidiya-antigravity-0.3.3.vsix`.
+The packaged file is `apidiya-vscode-0.3.4.vsix / apidiya-antigravity-0.3.4.vsix`.
 
 ---
 
