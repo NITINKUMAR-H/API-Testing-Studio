@@ -19,8 +19,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </style>
 </head>
 <body>
-<h2>ApiDiya <span class="small">v0.3.4</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<h2>ApiDiya <span class="small">v0.3.5</span></h2>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -50,17 +50,38 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <input id="url" placeholder="{{baseUrl}}/users">
 <label class="small">Auth</label>
 <div class="row">
-<select id="authType"><option value="none">None</option><option value="bearer">Bearer token</option><option value="apiKey">API key</option><option value="basic">Basic (user:password)</option></select>
+<select id="authType"><option value="none">None</option><option value="bearer">Bearer token</option><option value="apiKey">API key</option><option value="basic">Basic (user:password)</option><option value="oauth2">OAuth2 (authorization code + PKCE)</option></select>
 <input id="authKeyName" placeholder="Header name (API key)" value="X-API-Key">
 </div>
 <input id="authValue" type="password" placeholder="Token / key (not stored in History)">
+<div id="oauth2Box" style="display:none">
+<label class="small">OAuth2 — authorization code + PKCE. The client secret and tokens are kept in your operating system's keychain, never in the saved request. Sign-in opens your provider in the system browser and catches the redirect on your own machine (127.0.0.1) — the provider must support authorization code + PKCE with a localhost redirect.</label>
+<input id="oauth2AuthorizationUrl" placeholder="Authorization URL, e.g. https://provider.example.com/oauth/authorize">
+<input id="oauth2TokenUrl" placeholder="Token URL, e.g. https://provider.example.com/oauth/token">
+<div class="row"><input id="oauth2ClientId" placeholder="Client ID"><input id="oauth2Scopes" placeholder="Scopes (space-separated, optional)"></div>
+<input id="oauth2ClientSecret" type="password" placeholder="Client secret (optional, stored in the keychain)">
+<div><button id="oauth2SignIn" class="secondary">Sign in with OAuth2</button><button id="oauth2SignOut" class="secondary">Sign out</button></div>
+<div id="oauth2Status" class="small"></div>
+</div>
 <label class="small">Headers (one per line, Key: value)</label>
 <textarea id="headers" placeholder="Content-Type: application/json"></textarea>
 <label class="small">Query params (one per line, key=value)</label>
 <textarea id="query" placeholder="search=sample"></textarea>
 <div id="restBodyBox">
 <label class="small">Body (JSON / raw — sent as data only, never executed)</label>
+<div class="row"><select id="bodyMode"><option value="raw">Raw (JSON / text)</option><option value="multipart">Multipart (form-data)</option></select><button id="genTestData" class="secondary">Generate test data</button></div>
 <textarea id="body" placeholder="{}"></textarea>
+<div id="multipartBox" style="display:none">
+<label class="small">Multipart parts — text fields and files. Files are picked with the file dialog only; a pasted path is never read.</label>
+<div id="multipartParts"></div>
+<button id="addMultipartPart" class="secondary">Add part</button>
+</div>
+<div id="testDataBox" style="display:none">
+<label class="small">Generated test data — review it first, then apply it to the body (switches to Raw mode) or discard it. Generated data is a suggestion — check it before using.</label>
+<pre id="testDataPreview"></pre>
+<div><button id="useTestData">Use this body</button><button id="discardTestData" class="secondary">Discard</button></div>
+<div id="testDataStatus" class="small"></div>
+</div>
 </div>
 <div id="graphqlBox" style="display:none">
 <label class="small">GraphQL query (or mutation) — sent as {"query": ..., "variables": ...} to the URL above</label>
@@ -152,6 +173,12 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <h3>Recent test runs</h3>
 <div id="testRuns"></div>
 
+<h3>Monitors (scheduled test runs)</h3>
+<p class="small">A monitor re-runs a saved suite on a timer while the editor is open — 15 minutes, 1 hour, 6 hours or daily. Each run is recorded as a test run, like a manual one. Monitors do not run while the editor is closed. No popups — the last status shows here.</p>
+<div class="row"><select id="monitorSuite"></select><select id="monitorInterval"><option value="15">Every 15 minutes</option><option value="60">Every hour</option><option value="360">Every 6 hours</option><option value="1440">Daily</option></select><button id="createMonitor">Create monitor</button></div>
+<div id="monitorResult" class="small"></div>
+<div id="monitors"></div>
+
 <h3>Regression tests</h3>
 <p class="small">Failures you saved for re-checking. Running one re-sends the saved snapshot — never the live edited request — and says whether it is fixed or still failing. Save one from any failed test result, single or in a suite.</p>
 <div id="regressionTests"></div>
@@ -201,7 +228,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div id="sseLog"></div>
 
 <h3>MCP server (for AI agents)</h3>
-<p class="small">Exposes your collections as 16 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, send a GraphQL query, get the last response, import OpenAPI, generate tests, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
+<p class="small">Exposes your collections as 17 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, send a GraphQL query, get the last response, import OpenAPI, generate tests, generate test data, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
 <div class="row"><input id="mcpPort" value="3102"><button id="startMcp">Start MCP server</button><button id="stopMcp" class="secondary">Stop</button></div>
 <div id="mcpStatus" class="small">MCP server stopped.</div>
 <label class="small">MCP host config (Streamable HTTP)</label>
@@ -215,6 +242,10 @@ let state = null, currentId = null, currentAssertions = [], lastResult = null, l
 // across suite runs; lastRegressionResult survives a re-render so a
 // regression run's verdict is not wiped by the next state post.
 let suiteExplainSeq = 0, lastRegressionResult = null;
+// v0.3.5: multipart parts for the request in the builder, and the body
+// mode (raw / multipart). currentTestData holds the generated body
+// awaiting review — it is only applied when the user presses Use.
+let currentParts = [], currentBodyMode = 'raw', currentTestData = null;
 const $ = (id) => document.getElementById(id);
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function currentRequest(){
@@ -225,7 +256,17 @@ function currentRequest(){
     body: $('body').value, collectionId: $('saveCol').value, assertions: currentAssertions,
     jsonSchema: $('jsonSchema').value || undefined,
     kind: $('reqKind').value, graphqlQuery: $('graphqlQuery').value, graphqlVariables: $('graphqlVariables').value,
-    captureRule: (capPath && capVar) ? { jsonPath: capPath, variable: capVar } : undefined };
+    captureRule: (capPath && capVar) ? { jsonPath: capPath, variable: capVar } : undefined,
+    // v0.3.5: body mode + multipart parts, and the OAuth2 config. The
+    // client secret travels with the save only — the host moves it to the
+    // keychain and never stores it on the request.
+    bodyMode: currentBodyMode,
+    multipartParts: currentBodyMode === 'multipart' ? currentParts.map(p => ({ name: p.name, kind: p.kind, value: p.value, filePath: p.filePath, fileName: p.fileName })) : undefined,
+    oauth2AuthorizationUrl: $('oauth2AuthorizationUrl').value || undefined,
+    oauth2TokenUrl: $('oauth2TokenUrl').value || undefined,
+    oauth2ClientId: $('oauth2ClientId').value || undefined,
+    oauth2Scopes: $('oauth2Scopes').value || undefined,
+    oauth2ClientSecret: $('oauth2ClientSecret').value || undefined };
 }
 // v0.3.4: GraphQL requests show the Query + Variables boxes instead of
 // the REST body box, and always POST. The host enforces POST too, so a
@@ -236,6 +277,41 @@ function setKind(){
   $('restBodyBox').style.display = gql ? 'none' : '';
   if (gql) { $('method').value = 'POST'; }
 }
+// v0.3.5: show the OAuth2 box only for OAuth2 auth, and the multipart
+// part rows only in multipart body mode. Opening the OAuth2 box asks the
+// host for the current token status.
+function setAuthBox(){
+  $('oauth2Box').style.display = $('authType').value === 'oauth2' ? '' : 'none';
+  if ($('authType').value === 'oauth2' && currentId) {
+    $('oauth2Status').textContent = 'Checking token status…';
+    vscode.postMessage({ type: 'oauth2StatusRequest', requestId: currentId });
+  }
+}
+function setBodyMode(){
+  const multi = currentBodyMode === 'multipart';
+  $('multipartBox').style.display = multi ? '' : 'none';
+  $('body').style.display = multi ? 'none' : '';
+  renderParts();
+}
+// v0.3.5: multipart part rows. Text and file rows are edited in place;
+// the file row's file is chosen with the editor's file dialog, never by
+// typing a path.
+function renderParts(){
+  $('multipartParts').innerHTML = currentParts.map((p, i) =>
+    '<div class="row"><input placeholder="Part name" data-part="' + i + '" data-field="name" value="' + esc(p.name || '') + '">' +
+    '<select data-part="' + i + '" data-field="kind"><option value="text"' + (p.kind === 'text' ? ' selected' : '') + '>Text</option><option value="file"' + (p.kind === 'file' ? ' selected' : '') + '>File</option></select></div>' +
+    (p.kind === 'text'
+      ? '<input placeholder="Value" data-part="' + i + '" data-field="value" value="' + esc(p.value || '') + '">'
+      : '<div class="row"><input readonly value="' + esc(p.fileName || p.filePath || 'No file chosen') + '"><button class="secondary" onclick="pickFile(' + i + ')">Choose file…</button></div>') +
+    '<div><button class="secondary" onclick="delPart(' + i + ')">Remove part</button></div>').join('')
+    || '<p class="small">No parts yet — add a text field or a file.</p>';
+}
+window.pickFile = (i) => vscode.postMessage({ type: 'pickMultipartFile', index: i });
+window.delPart = (i) => { currentParts.splice(i, 1); renderParts(); };
+// v0.3.5: monitors — run now, enable/disable, delete.
+window.runMonitor = (id) => vscode.postMessage({ type: 'runMonitorNow', id });
+window.toggleMonitor = (id) => vscode.postMessage({ type: 'toggleMonitor', id });
+window.delMonitor = (id) => vscode.postMessage({ type: 'deleteMonitor', id });
 // v0.3.4: response-time trend for the selected request. The host keeps
 // the entries; this only presents them. Under 2 runs there is no trend
 // to report, so it says so instead of inventing one.
@@ -308,6 +384,23 @@ function render(){
   $('testRuns').innerHTML = (state.testRuns || []).map(t =>
     '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed · ' + esc(t.executedAt) +
     ' <button class="secondary" onclick="exportReport(\'' + t.id + '\')">Export report</button></div>').join('') || '<p class="small">No test runs yet.</p>';
+  // v0.3.5: monitors — list with last status, enable/disable, run now,
+  // delete. A monitor whose suite was deleted shows as broken, never
+  // as a silent pass or fail.
+  $('monitorSuite').innerHTML = (state.suites || []).map(s => '<option value="' + s.id + '">' + esc(s.name) + '</option>').join('') || '<option value="">(no suites yet)</option>';
+  $('monitors').innerHTML = (state.monitors || []).map(m => {
+    const status = m.broken
+      ? '<span class="bad"><b>Broken — its suite was deleted</b></span>'
+      : m.lastStatus === 'pass' ? '<span class="ok"><b>Last run: pass</b></span>'
+      : m.lastStatus === 'fail' ? '<span class="bad"><b>Last run: fail</b></span>'
+      : '<span class="small">Never run</span>';
+    const when = m.lastRunAt ? ' · ' + esc(m.lastRunAt) : '';
+    const every = m.intervalMinutes === 1440 ? 'daily' : m.intervalMinutes >= 60 ? 'every ' + (m.intervalMinutes / 60) + 'h' : 'every ' + m.intervalMinutes + ' min';
+    return '<div class="item"><b>' + esc(m.name) + '</b> — ' + every + ' · ' + (m.enabled ? 'enabled' : 'disabled') + '<br>' + status + when +
+      ' <button class="secondary" onclick="runMonitor(\'' + m.id + '\')">Run now</button>' +
+      ' <button class="secondary" onclick="toggleMonitor(\'' + m.id + '\')">' + (m.enabled ? 'Disable' : 'Enable') + '</button>' +
+      ' <button class="secondary" onclick="delMonitor(\'' + m.id + '\')">Delete</button></div>';
+  }).join('') || '<p class="small">No monitors yet — pick a suite above and create one.</p>';
   // v0.3.3: regression tests — snapshots of past failures, with Run / Delete.
   $('regressionTests').innerHTML = (state.regressionTests || []).map(r =>
     '<div class="item"><b>' + esc(r.requestName) + '</b> ' + esc(r.method) + ' ' + esc(r.url) +
@@ -340,6 +433,18 @@ window.loadReq = (colId, reqId) => {
   $('captureVar').value = (r.captureRule && r.captureRule.variable) || '';
   $('captureRuleStatus').textContent = '';
   setKind();
+  // v0.3.5: OAuth2 config, multipart parts and body mode.
+  $('oauth2AuthorizationUrl').value = r.oauth2AuthorizationUrl || '';
+  $('oauth2TokenUrl').value = r.oauth2TokenUrl || '';
+  $('oauth2ClientId').value = r.oauth2ClientId || '';
+  $('oauth2Scopes').value = r.oauth2Scopes || '';
+  $('oauth2ClientSecret').value = '';
+  $('oauth2Status').textContent = '';
+  currentBodyMode = r.bodyMode || 'raw';
+  $('bodyMode').value = currentBodyMode;
+  currentParts = (r.multipartParts || []).map(p => ({ name: p.name, kind: p.kind || 'text', value: p.value || '', filePath: p.filePath || '', fileName: p.fileName || '' }));
+  currentTestData = null; $('testDataBox').style.display = 'none';
+  setAuthBox(); setBodyMode();
   currentAssertions = r.assertions ? r.assertions.slice() : [];
   $('jsonSchema').value = r.jsonSchema || '';
   $('breakingResult').innerHTML = '';
@@ -433,6 +538,29 @@ $('addMock').onclick = () => vscode.postMessage({ type: 'addMock', mock: { metho
 $('startMock').onclick = () => vscode.postMessage({ type: 'startMock', port: $('mockPort').value });
 $('stopMock').onclick = () => vscode.postMessage({ type: 'stopMock' });
 $('reqKind').onchange = () => setKind();
+// v0.3.5: OAuth2, multipart and test-data controls. Multipart part
+// inputs write back into currentParts as they are typed; the kind
+// select re-renders the row (text value ↔ file picker).
+$('authType').onchange = () => setAuthBox();
+$('bodyMode').onchange = () => { currentBodyMode = $('bodyMode').value; setBodyMode(); };
+$('addMultipartPart').onclick = () => { currentParts.push({ name: '', kind: 'text', value: '' }); renderParts(); };
+$('multipartParts').addEventListener('input', (e) => {
+  const el = e.target, i = Number(el.getAttribute('data-part')), field = el.getAttribute('data-field');
+  if (!isNaN(i) && field && currentParts[i]) { currentParts[i][field] = el.value; }
+});
+$('multipartParts').addEventListener('change', (e) => {
+  const el = e.target, i = Number(el.getAttribute('data-part')), field = el.getAttribute('data-field');
+  if (!isNaN(i) && field && currentParts[i]) { currentParts[i][field] = el.value; if (field === 'kind') { renderParts(); } }
+});
+$('oauth2SignIn').onclick = () => { $('oauth2Status').textContent = 'Opening the sign-in page in your browser…'; vscode.postMessage({ type: 'oauth2SignIn', request: currentRequest() }); };
+$('oauth2SignOut').onclick = () => { $('oauth2Status').textContent = 'Signing out…'; vscode.postMessage({ type: 'oauth2SignOut', request: currentRequest() }); };
+// v0.3.5: generate test data — the host picks the schema (saved schema,
+// then the JSON Schema box, then inferred from the last response). The
+// generated JSON is shown for review and only applied on Use.
+$('genTestData').onclick = () => { $('testDataStatus').textContent = 'Generating test data…'; $('testDataBox').style.display = ''; vscode.postMessage({ type: 'aiGenerateTestData', request: currentRequest(), schemaText: $('jsonSchema').value, result: lastResult }); };
+$('useTestData').onclick = () => { if (currentTestData) { currentBodyMode = 'raw'; $('bodyMode').value = 'raw'; $('body').value = currentTestData; currentTestData = null; $('testDataBox').style.display = 'none'; setBodyMode(); } };
+$('discardTestData').onclick = () => { currentTestData = null; $('testDataBox').style.display = 'none'; $('testDataStatus').textContent = ''; };
+$('createMonitor').onclick = () => { $('monitorResult').textContent = 'Creating monitor…'; vscode.postMessage({ type: 'createMonitor', suiteId: $('monitorSuite').value, intervalMinutes: $('monitorInterval').value }); };
 $('fetchSchema').onclick = () => { $('schemaResult').textContent = 'Asking the endpoint for its schema…'; vscode.postMessage({ type: 'fetchGraphqlSchema', url: $('url').value }); };
 $('captureBtn').onclick = () => { $('captureResult').textContent = 'Capturing…'; vscode.postMessage({ type: 'captureVariable', requestId: currentId, jsonPath: $('capPath').value, name: $('capName').value, result: lastResult }); };
 $('compareResp').onclick = () => { $('diffResult').innerHTML = '<p class="small">Comparing the last two responses…</p>'; vscode.postMessage({ type: 'compareResponses', requestId: currentId }); };
@@ -441,7 +569,11 @@ $('send').onclick = () => vscode.postMessage({ type: 'sendRequest', request: cur
 $('saveReq').onclick = () => vscode.postMessage({ type: 'saveRequest', request: currentRequest() });
 $('dupReq').onclick = () => vscode.postMessage({ type: 'duplicateRequest', request: currentRequest() });
 $('delReq').onclick = () => { vscode.postMessage({ type: 'deleteRequest', request: currentRequest() }); currentId = null; };
-$('newReq').onclick = () => { currentId = null; currentAssertions = []; renderAssertions(); $('reqName').value = 'Untitled Request'; $('method').value = 'GET'; $('url').value = '{{baseUrl}}/users'; $('headers').value = ''; $('query').value = ''; $('authType').value = 'none'; $('authValue').value = ''; $('body').value = ''; $('jsonSchema').value = ''; $('reqKind').value = 'rest'; $('graphqlQuery').value = ''; $('graphqlVariables').value = ''; $('capturePath').value = ''; $('captureVar').value = ''; setKind(); render(); };
+$('newReq').onclick = () => { currentId = null; currentAssertions = []; renderAssertions(); $('reqName').value = 'Untitled Request'; $('method').value = 'GET'; $('url').value = '{{baseUrl}}/users'; $('headers').value = ''; $('query').value = ''; $('authType').value = 'none'; $('authValue').value = ''; $('body').value = ''; $('jsonSchema').value = ''; $('reqKind').value = 'rest'; $('graphqlQuery').value = ''; $('graphqlVariables').value = ''; $('capturePath').value = ''; $('captureVar').value = '';
+  // v0.3.5: clear the OAuth2 config, multipart parts and body mode.
+  $('oauth2AuthorizationUrl').value = ''; $('oauth2TokenUrl').value = ''; $('oauth2ClientId').value = ''; $('oauth2Scopes').value = ''; $('oauth2ClientSecret').value = ''; $('oauth2Status').textContent = '';
+  currentBodyMode = 'raw'; $('bodyMode').value = 'raw'; currentParts = []; currentTestData = null; $('testDataBox').style.display = 'none';
+  setKind(); setAuthBox(); setBodyMode(); render(); };
 $('newCol').onclick = () => { if ($('newColName').value.trim()) vscode.postMessage({ type: 'newCollection', name: $('newColName').value.trim() }); };
 $('saveEnv').onclick = () => vscode.postMessage({ type: 'saveEnvVars', envId: $('envSelect').value, varsText: $('envVars').value });
 $('envSelect').onchange = () => vscode.postMessage({ type: 'setActiveEnv', envId: $('envSelect').value });
@@ -628,6 +760,27 @@ window.addEventListener('message', (e) => {
     }
   }
   if (m.type === 'downloadCount') { $('dlNumber').textContent = Number(m.count).toLocaleString('en-IN'); }
+  // v0.3.5: monitor creation, OAuth2 status, test-data review, and the
+  // multipart file picker's reply.
+  if (m.type === 'monitorResult') {
+    $('monitorResult').textContent = m.ok ? ('✓ Monitor created for "' + m.name + '".') : (m.error || 'Could not create the monitor.');
+  }
+  if (m.type === 'oauth2Status') {
+    if (!m.ok) { $('oauth2Status').textContent = m.error || 'Sign-in failed.'; return; }
+    if (!m.signedIn) { $('oauth2Status').textContent = 'Not signed in with OAuth2.'; return; }
+    const mins = m.expiresInMs == null ? null : Math.max(0, Math.round(m.expiresInMs / 60000));
+    $('oauth2Status').textContent = mins == null ? '✓ Signed in with OAuth2.' : '✓ Signed in with OAuth2 — token expires in ' + mins + ' minute' + (mins === 1 ? '' : 's') + '.';
+  }
+  if (m.type === 'testDataResult') {
+    if (!m.ok) { $('testDataStatus').textContent = m.error || 'Could not generate test data.'; $('testDataPreview').textContent = ''; return; }
+    currentTestData = m.body;
+    $('testDataPreview').textContent = m.body;
+    $('testDataStatus').textContent = '[' + (m.source === 'ai' ? 'Local AI (Ollama)' : 'Rule-based — Ollama was not available') + '] Review the body above, then press "Use this body" to put it in the request body, or Discard.';
+  }
+  if (m.type === 'multipartFilePicked') {
+    const p = currentParts[m.index];
+    if (p) { p.filePath = m.filePath; p.fileName = m.fileName; renderParts(); }
+  }
 });
 vscode.postMessage({ type: 'ready' });
 </script>

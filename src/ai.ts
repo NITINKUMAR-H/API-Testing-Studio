@@ -344,6 +344,205 @@ export async function generateAiMockBody(settings: OllamaSettings, request: ApiR
   return parseGeneratedMockBody(ai.text, schemaText);
 }
 
+// --- v0.3.5: AI-generated realistic test data --------------------------
+// "Generate test data" takes a JSON Schema — the request's saved schema,
+// a pasted schema, or one inferred from the last response — and asks
+// local Ollama for one realistic JSON body matching it: believable
+// names, emails, dates and numbers that fit the field names. The
+// generated body is shown for review first and only applied when the
+// user confirms — never auto-applied. When Ollama is unavailable, the
+// labelled rule-based fallback generates simple plausible values
+// straight from the schema (strings from the field name, numbers in
+// range, booleans, arrays with one item). No auth value is ever put in
+// a prompt: the schema is public API surface, the token is not.
+
+/** Prompt asking the model for one realistic JSON body matching the schema. */
+export function buildTestDataPrompt(schemaText: string): string {
+  return [
+    'You are helping test a REST API. Reply with ONLY a JSON object (or JSON array, if the schema describes an array), no other text.',
+    'The JSON must match this JSON Schema exactly: required properties must be present, types must match, and enum values must be one of the allowed values.',
+    'Use realistic values: believable names, emails, dates and numbers that fit the field names — a field called "email" gets a real-looking email address, "name" gets a person or product name, "city" gets a real city, "age" gets a plausible age.',
+    `JSON Schema:\n${schemaText}`,
+  ].join('\n');
+}
+
+export type TestDataResult =
+  | { ok: true; body: string }
+  | { ok: false; error: string; validationErrors?: string[] };
+
+/**
+ * Parse model output into a test-data body and validate it against the
+ * schema before it may be shown as usable. Tolerates markdown fences.
+ * Returns the pretty-printed body on success; on any failure a readable
+ * error (and the schema mismatches, when that is the cause) — never a body.
+ */
+export function parseGeneratedTestData(text: string, schemaText: string): TestDataResult {
+  const raw = extractJson(text);
+  if (!raw) { return { ok: false, error: 'The AI reply did not contain a JSON value.' }; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return { ok: false, error: 'The AI reply was not valid JSON.' }; }
+  const body = JSON.stringify(parsed, null, 2);
+  const checked = validateResponseAgainstSchema(body, schemaText);
+  if (checked.parseError) { return { ok: false, error: checked.parseError }; }
+  if (!checked.valid) {
+    return {
+      ok: false,
+      error: `The AI-generated data does not match the schema (${checked.errors.length} mismatch${checked.errors.length === 1 ? '' : 'es'}). Nothing was applied — try again, or edit the body by hand.`,
+      validationErrors: checked.errors,
+    };
+  }
+  return { ok: true, body };
+}
+
+// --- Rule-based test-data fallback ---------------------------------------
+// Generates simple plausible values straight from the schema, so test
+// data still works when Ollama is down. Field names drive the values:
+// "email" gets an email, "name" a person name, "city" a real city, and
+// so on; numbers respect minimum/maximum; enums take their first value.
+// Depth and width are capped so a huge schema cannot blow up. The
+// output is generated from the schema itself, so it fits the schema
+// except for arbitrary regex patterns, which no generator can satisfy
+// without running them.
+
+const TEST_DATA_MAX_DEPTH = 5;
+const TEST_DATA_MAX_PROPS = 50;
+
+function testDataStringFor(field: string, schema: Record<string, unknown>): string {
+  const name = field.toLowerCase();
+  if (schema.format === 'email' || name.includes('email')) { return 'aarav.sharma@example.com'; }
+  if (schema.format === 'date-time' || name.includes('datetime') || name.includes('timestamp')) { return '2026-01-15T10:30:00Z'; }
+  if (schema.format === 'date' || name.includes('date')) { return '2026-01-15'; }
+  if (schema.format === 'uri' || schema.format === 'url' || name.includes('url') || name.includes('website')) { return 'https://example.com'; }
+  if (schema.format === 'uuid' || name === 'uuid' || name.endsWith('uuid')) { return '550e8400-e29b-41d4-a716-446655440000'; }
+  if (name.includes('phone') || name.includes('mobile') || name.includes('tel')) { return '+91 98765 43210'; }
+  if (name.includes('password')) { return 'S3cure-Pass-2026'; }
+  if (name === 'city' || name.endsWith('city')) { return 'Bengaluru'; }
+  if (name === 'country' || name.endsWith('country')) { return 'India'; }
+  if (name === 'firstname' || name === 'first_name' || name === 'first-name') { return 'Aarav'; }
+  if (name === 'lastname' || name === 'last_name' || name === 'last-name') { return 'Sharma'; }
+  if (name === 'name' || name.endsWith('_name') || name.endsWith('-name')) { return 'Aarav Sharma'; }
+  if (name.includes('title')) { return 'Sample Product'; }
+  if (name.includes('description')) { return 'A sample description for testing.'; }
+  if (name.includes('company') || name.includes('organisation') || name.includes('organization')) { return 'Acme Corp'; }
+  if (name.includes('color') || name.includes('colour')) { return 'blue'; }
+  const minLength = typeof schema.minLength === 'number' ? schema.minLength : 0;
+  const maxLength = typeof schema.maxLength === 'number' ? schema.maxLength : 0;
+  let value = `Sample ${field}`;
+  if (maxLength > 0 && value.length > maxLength) { value = value.slice(0, maxLength) || 'x'.repeat(maxLength); }
+  if (value.length < minLength) { value = value.padEnd(minLength, 'x'); }
+  return value;
+}
+
+function testDataNumberFor(field: string, schema: Record<string, unknown>, integer: boolean): number {
+  const name = field.toLowerCase();
+  const min = typeof schema.minimum === 'number' ? schema.minimum : undefined;
+  const max = typeof schema.maximum === 'number' ? schema.maximum : undefined;
+  const clamp = (v: number): number => {
+    let out = v;
+    if (min !== undefined && out < min) { out = min; }
+    if (max !== undefined && out > max) { out = max; }
+    if (min !== undefined && max !== undefined && min > max) { out = min; }
+    return out;
+  };
+  let base: number;
+  if (name.includes('price') || name.includes('amount') || name.includes('total') || name.includes('cost')) { base = integer ? 250 : 199.99; }
+  else if (name.includes('age')) { base = 28; }
+  else if (name.includes('count') || name.includes('quantity') || name.includes('qty')) { base = 3; }
+  else if (name.includes('year')) { base = 2026; }
+  else if (name.includes('rating') || name.includes('score')) { base = integer ? 4 : 4.5; }
+  else { base = integer ? 42 : 19.99; }
+  return clamp(base);
+}
+
+function testDataValueFor(field: string, schema: unknown, depth: number): unknown {
+  if (depth > TEST_DATA_MAX_DEPTH) { return null; }
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) { return `Sample ${field}`; }
+  const s = schema as Record<string, unknown>;
+  if (Array.isArray(s.enum) && s.enum.length > 0) { return s.enum[0]; }
+  const types = Array.isArray(s.type) ? (s.type as string[]) : (typeof s.type === 'string' ? [s.type] : []);
+  const type = types[0];
+  if (!type) {
+    if (s.properties && typeof s.properties === 'object') { return testDataObject(s, depth); }
+    return `Sample ${field}`;
+  }
+  switch (type) {
+    case 'string': return testDataStringFor(field, s);
+    case 'integer': return testDataNumberFor(field, s, true);
+    case 'number': return testDataNumberFor(field, s, false);
+    case 'boolean': return true;
+    case 'null': return null;
+    case 'array': {
+      const count = Math.max(1, Math.min(typeof s.minItems === 'number' ? s.minItems : 1, 3));
+      const itemSchema = s.items && typeof s.items === 'object' ? s.items : {};
+      return Array.from({ length: count }, () => testDataValueFor(field, itemSchema, depth + 1));
+    }
+    case 'object': return testDataObject(s, depth);
+    default: return `Sample ${field}`;
+  }
+}
+
+function testDataObject(schema: Record<string, unknown>, depth: number): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<string, unknown>;
+  const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+  const keys = [
+    ...required.filter((k) => k in props),
+    ...Object.keys(props).filter((k) => !required.includes(k)),
+  ].slice(0, TEST_DATA_MAX_PROPS);
+  for (const key of keys) {
+    out[key] = testDataValueFor(key, props[key], depth + 1);
+  }
+  return out;
+}
+
+/**
+ * Generate a test-data body from a schema without any model: simple
+ * plausible values straight from the schema. Returns a readable error
+ * when the schema itself is not valid JSON or not a schema object.
+ */
+export function generateTestDataRuleBased(schemaText: string): TestDataResult {
+  let schema: unknown;
+  try { schema = JSON.parse(schemaText); } catch {
+    return { ok: false, error: 'The JSON Schema is not valid JSON — fix the schema and try again.' };
+  }
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { ok: false, error: 'The JSON Schema is not a JSON Schema object.' };
+  }
+  const s = schema as Record<string, unknown>;
+  let value: unknown;
+  if (s.type === 'array' || Array.isArray(s.type) && (s.type as string[]).includes('array')) {
+    value = testDataValueFor('items', schema, 0);
+  } else {
+    value = testDataValueFor('body', schema, 0);
+  }
+  return { ok: true, body: JSON.stringify(value, null, 2) };
+}
+
+export type AiTestDataResult =
+  | { ok: true; body: string; source: 'ai' | 'rule-based' }
+  | { ok: false; error: string };
+
+/**
+ * Generate test data for a schema: local Ollama first, and the labelled
+ * rule-based fallback when Ollama is unavailable or its body does not
+ * fit the schema. The caller shows the body for review — it is never
+ * applied automatically. Nothing is sent anywhere except the configured
+ * Ollama URL.
+ */
+export async function generateTestData(settings: OllamaSettings, schemaText: string): Promise<AiTestDataResult> {
+  try { JSON.parse(schemaText); } catch {
+    return { ok: false, error: 'The JSON Schema is not valid JSON — fix the schema and try again.' };
+  }
+  const ai = await callOllama(settings, buildTestDataPrompt(schemaText));
+  if (ai.ok) {
+    const parsed = parseGeneratedTestData(ai.text, schemaText);
+    if (parsed.ok) { return { ok: true, body: parsed.body, source: 'ai' }; }
+  }
+  const fallback = generateTestDataRuleBased(schemaText);
+  if (fallback.ok) { return { ok: true, body: fallback.body, source: 'rule-based' }; }
+  return { ok: false, error: fallback.error };
+}
+
 // --- Ollama transport --------------------------------------------------
 // Plain fetch against the user's own Ollama server. A failure is returned
 // as a clear message (Ollama down, model missing, timeout) — never thrown

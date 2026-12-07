@@ -4,21 +4,21 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ApiCollection, ApiRequest, Assertion, BreakingChangeResult, DiffResult, Environment, HistoryEntry, HttpResult,
-  MockEndpoint, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
-  buildGraphqlBody, buildHeaders, buildRegressionEntry, checkBreakingChangesAgainstSchema,
-  countSchemaProperties, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
-  evaluateRegressionSnapshot, exportCollectionOpenApi, exportTestReportMarkdown, extractJsonPathValue,
-  findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
-  inferSchemaFromValue, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
-  parseHeaders, parseImportedCollections, parseIntrospectionTypes, prettyPrint, redactHeaders,
-  seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
-  validateResponseAgainstSchema, appendResponseTimeEntry,
-  GRAPHQL_INTROSPECTION_QUERY,
+  MockEndpoint, Monitor, MultipartInputPart, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
+  buildGraphqlBody, buildHeaders, buildMultipartBody, buildOAuth2AuthorizeUrl, buildRegressionEntry, checkBreakingChangesAgainstSchema,
+  countSchemaProperties, createPkceVerifier, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
+  evaluateRegressionSnapshot, exchangeOAuth2Code, exportCollectionOpenApi, exportTestReportMarkdown, extractJsonPathValue,
+  findBrokenMonitors, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
+  inferSchemaFromValue, isMonitorDue, isOAuth2TokenExpired, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
+  parseHeaders, parseImportedCollections, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
+  refreshOAuth2Token, seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
+  validateResponseAgainstSchema, appendMonitor, appendResponseTimeEntry,
+  GRAPHQL_INTROSPECTION_QUERY, MONITOR_INTERVALS,
 } from './api';
 import {
   DEFAULT_MODEL, DEFAULT_OLLAMA_URL, OllamaSettings,
   buildExplainPrompt, buildRequestGenPrompt, buildTestGenPrompt, callOllama,
-  checkOllama, explainFailureRuleBased, generateAiMockBody, parseGeneratedAssertions, parseGeneratedRequest,
+  checkOllama, explainFailureRuleBased, generateAiMockBody, generateTestData, parseGeneratedAssertions, parseGeneratedRequest,
 } from './ai';
 import { McpContext, handleMcpMessage } from './mcp';
 
@@ -38,12 +38,32 @@ interface State {
   // v0.3.4: response-time history per request id. Just {ms, status, at}
   // — no bodies, no headers. 20 entries per request, 500 total.
   responseTimes: Record<string, ResponseTimeEntry[]>;
+  // v0.3.5: scheduled test runs (monitors). 10 at most; the host runs
+  // due ones on a timer while the editor is open.
+  monitors: Monitor[];
 }
 
 /** Metadata for one captured variable. The value itself is in the keychain; preview is first 4 chars + •••. */
 export interface CapturedVariableMeta { name: string; source: string; at: string; preview: string; }
 
 const MAX_HISTORY = 100;
+
+/** Content-Type for a picked file, guessed from its extension. Unknown extensions are generic binary. */
+function contentTypeForFile(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  switch (ext) {
+    case '.json': return 'application/json';
+    case '.png': return 'image/png';
+    case '.jpg': case '.jpeg': return 'image/jpeg';
+    case '.gif': return 'image/gif';
+    case '.pdf': return 'application/pdf';
+    case '.txt': return 'text/plain';
+    case '.csv': return 'text/csv';
+    case '.xml': return 'application/xml';
+    case '.zip': return 'application/zip';
+    default: return 'application/octet-stream';
+  }
+}
 
 function randomNonce(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -66,7 +86,200 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // v0.3.4: previousResult keeps the response before the last one, so the
   // sidebar can diff the last two responses. In-memory only, same cap.
   private lastResponses = new Map<string, { result?: HttpResult; error?: string; previousResult?: HttpResult }>();
-  constructor(private readonly context: vscode.ExtensionContext, private state: State) {}
+  // v0.3.5: monitor timer (runs due monitors while the editor is open)
+  // and the in-progress OAuth2 sign-in listener (one at a time).
+  private monitorTimer: NodeJS.Timeout | undefined;
+  private monitorRunning = false;
+  private oauth2Listener: http.Server | undefined;
+  constructor(private readonly context: vscode.ExtensionContext, private state: State) {
+    this.monitorTimer = setInterval(() => { void this.runDueMonitors(); }, 60_000);
+  }
+
+  public stopMonitors(): void {
+    if (this.monitorTimer) { clearInterval(this.monitorTimer); this.monitorTimer = undefined; }
+  }
+
+  // v0.3.5: run every due monitor. A monitor whose suite was deleted is
+  // flagged broken (and left alone) instead of failing silently. Runs
+  // are recorded as test runs exactly like manual suite runs. Overlapping
+  // timer ticks are skipped — one monitor sweep at a time.
+  private async runDueMonitors(): Promise<void> {
+    if (this.monitorRunning) { return; }
+    this.monitorRunning = true;
+    try {
+      const now = Date.now();
+      for (const monitor of this.state.monitors) {
+        if (!monitor.enabled || !isMonitorDue(monitor, now)) { continue; }
+        const suite = this.state.suites.find((s) => s.id === monitor.suiteId);
+        if (!suite) {
+          monitor.broken = true;
+          await this.save();
+          this.postState();
+          continue;
+        }
+        monitor.broken = false;
+        const summary = await this.runSuiteInternal(suite);
+        monitor.lastRunAt = new Date().toISOString();
+        monitor.lastStatus = summary.failed > 0 ? 'fail' : 'pass';
+        await this.save();
+        this.postState();
+      }
+    } finally { this.monitorRunning = false; }
+  }
+
+  // v0.3.5: OAuth2 keychain keys. The client secret, access token and
+  // refresh token live here only — never in state, requests or history.
+  private oauth2Key(id: string, part: string): string { return `apidiya.oauth2.${id}.${part}`; }
+
+  private async saveOAuth2ClientSecret(id: string, value: string): Promise<void> {
+    if (!value) { return; }
+    try { await this.context.secrets.store(this.oauth2Key(id, 'clientSecret'), value); } catch { /* keychain unavailable */ }
+  }
+
+  /**
+   * Resolve an OAuth2 request's access token from the keychain, refreshing
+   * it first when it is expired and a refresh token exists. Returns a
+   * Bearer copy of the request on success, or a plain "sign in again"
+   * error — never a send without auth.
+   */
+  private async resolveOAuth2Token(requestId: string | undefined, expiresAt: number | undefined): Promise<{ token: string } | { error: string }> {
+    if (!requestId) { return { error: 'Not signed in with OAuth2 yet — save the request, then press "Sign in with OAuth2".' }; }
+    let access: string | undefined;
+    try { access = await this.context.secrets.get(this.oauth2Key(requestId, 'access')); } catch { /* keychain unavailable */ }
+    if (!access) { return { error: 'Not signed in with OAuth2 yet — press "Sign in with OAuth2" on this request first.' }; }
+    if (!isOAuth2TokenExpired({ expiresAt: expiresAt ?? null })) { return { token: access }; }
+    let refresh: string | undefined;
+    try { refresh = await this.context.secrets.get(this.oauth2Key(requestId, 'refresh')); } catch { /* ignore */ }
+    if (!refresh) { return { error: 'Your OAuth2 access token expired — sign in again.' }; }
+    const saved = this.findRequest(requestId);
+    if (!saved || !saved.oauth2TokenUrl || !saved.oauth2ClientId) {
+      return { error: 'Your OAuth2 access token expired — sign in again.' };
+    }
+    let clientSecret: string | undefined;
+    try { clientSecret = await this.context.secrets.get(this.oauth2Key(requestId, 'clientSecret')); } catch { /* no secret stored */ }
+    const refreshed = await refreshOAuth2Token(saved.oauth2TokenUrl, { clientId: saved.oauth2ClientId, clientSecret, refreshToken: refresh });
+    if (!refreshed.ok) { return { error: 'Your OAuth2 access token expired and could not be refreshed — sign in again.' }; }
+    try {
+      await this.context.secrets.store(this.oauth2Key(requestId, 'access'), refreshed.token.accessToken);
+      if (refreshed.token.refreshToken) {
+        await this.context.secrets.store(this.oauth2Key(requestId, 'refresh'), refreshed.token.refreshToken);
+      }
+    } catch { /* keychain unavailable: the new token cannot be kept */ }
+    if (refreshed.token.expiresAt !== null) {
+      saved.oauth2ExpiresAt = refreshed.token.expiresAt;
+      await this.save();
+    }
+    return { token: refreshed.token.accessToken };
+  }
+
+  private async resolveOAuth2(request: ApiRequest): Promise<{ request: ApiRequest } | { error: string }> {
+    const saved = request.id ? this.findRequest(request.id) : undefined;
+    const resolved = await this.resolveOAuth2Token(request.id, saved?.oauth2ExpiresAt ?? request.oauth2ExpiresAt);
+    if ('error' in resolved) { return resolved; }
+    return { request: { ...request, authType: 'bearer', authValue: resolved.token } };
+  }
+
+  /**
+   * Sign in with OAuth2 (authorization code + PKCE). Opens the provider's
+   * authorization URL in the system browser, catches the redirect on a
+   * localhost listener that lives only for this login, verifies the state,
+   * exchanges the code for tokens and stores them in the keychain. The
+   * listener is stopped right after — success, failure or timeout.
+   */
+  private async oauth2SignIn(req: ApiRequest): Promise<{ ok: true; expiresInMs: number | null } | { ok: false; error: string }> {
+    const authorizationUrl = (req.oauth2AuthorizationUrl || '').trim();
+    const tokenUrl = (req.oauth2TokenUrl || '').trim();
+    const clientId = (req.oauth2ClientId || '').trim();
+    if (!authorizationUrl || !tokenUrl || !clientId) {
+      return { ok: false, error: 'Fill in the authorization URL, token URL and client ID first.' };
+    }
+    if (!req.id) { return { ok: false, error: 'Save the request first, then sign in.' }; }
+    if (this.oauth2Listener) { return { ok: false, error: 'A sign-in is already in progress — finish it or wait for it to time out.' }; }
+    const verifier = createPkceVerifier();
+    const challenge = pkceChallenge(verifier);
+    const state = randomNonce();
+    const server = http.createServer();
+    this.oauth2Listener = server;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve());
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        return { ok: false, error: 'Could not start the local sign-in listener.' };
+      }
+      const redirectUri = `http://127.0.0.1:${address.port}/callback`;
+      const authorizeUrl = buildOAuth2AuthorizeUrl(authorizationUrl, clientId, redirectUri, req.oauth2Scopes || '', state, challenge);
+      const code = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error('Sign-in timed out after 5 minutes — try again.'));
+        }, 300_000);
+        server.on('request', (reqMsg, res) => {
+          const url = new URL(reqMsg.url || '/', redirectUri);
+          if (url.pathname !== '/callback') { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); return; }
+          clearTimeout(timer);
+          try {
+            const parsed = parseOAuth2CallbackUrl(url.toString(), state);
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end('<h1>Signed in — you can close this tab and go back to the editor.</h1>');
+            resolve(parsed.code);
+          } catch (err) {
+            res.writeHead(400, { 'Content-Type': 'text/html' });
+            res.end('<h1>Sign-in failed — you can close this tab.</h1>');
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      });
+      let clientSecret: string | undefined;
+      try { clientSecret = await this.context.secrets.get(this.oauth2Key(req.id, 'clientSecret')); } catch { /* no secret stored */ }
+      const exchanged = await exchangeOAuth2Code(tokenUrl, { clientId, clientSecret, code, redirectUri, codeVerifier: verifier });
+      if (!exchanged.ok) { return { ok: false, error: exchanged.error }; }
+      try {
+        await this.context.secrets.store(this.oauth2Key(req.id, 'access'), exchanged.token.accessToken);
+        if (exchanged.token.refreshToken) {
+          await this.context.secrets.store(this.oauth2Key(req.id, 'refresh'), exchanged.token.refreshToken);
+        }
+      } catch { /* keychain unavailable: the tokens cannot be kept */ }
+      const saved = this.findRequest(req.id);
+      if (saved && exchanged.token.expiresAt !== null) {
+        saved.oauth2ExpiresAt = exchanged.token.expiresAt;
+        await this.save();
+        this.postState();
+      }
+      return { ok: true, expiresInMs: exchanged.token.expiresAt !== null ? exchanged.token.expiresAt - Date.now() : null };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try { server.close(); } catch { /* ignore */ }
+      if (this.oauth2Listener === server) { this.oauth2Listener = undefined; }
+    }
+  }
+
+  // v0.3.5: build a multipart/form-data body from the request's parts.
+  // Text values substitute {{variables}} like everything else; file
+  // bytes are read here, from paths the user picked in the file dialog.
+  // A missing file or an unreadable one is a plain error, not a send.
+  private async buildMultipartBodyFor(req: ApiRequest): Promise<{ body: Buffer; contentType: string } | { error: string }> {
+    const parts: MultipartInputPart[] = [];
+    for (const part of req.multipartParts || []) {
+      if (!part.name.trim()) { continue; }
+      if (part.kind === 'file') {
+        if (!part.filePath) {
+          return { error: `File part "${part.name}" has no file chosen — pick one with the file dialog.` };
+        }
+        let content: Buffer;
+        try { content = fs.readFileSync(part.filePath); } catch {
+          return { error: `Could not read the file for part "${part.name}" — pick it again with the file dialog.` };
+        }
+        const fileName = part.fileName || path.basename(part.filePath);
+        parts.push({ name: part.name, fileName, contentType: contentTypeForFile(fileName), content });
+      } else {
+        parts.push({ name: part.name, value: part.value || '' });
+      }
+    }
+    return buildMultipartBody(parts);
+  }
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
@@ -76,6 +289,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     view.webview.html = fs.readFileSync(htmlPath, 'utf8').replace(/__NONCE__/g, nonce);
     view.webview.onDidReceiveMessage((msg) => { void this.handleMessage(msg); });
     void this.fetchDownloadCount();
+    // v0.3.5: a monitor that came due while the editor was closed runs
+    // within a minute of the sidebar opening (the timer checks every minute after that).
+    void this.runDueMonitors();
   }
 
   // Live download count for the sidebar, shown inside Antigravity/VS Code.
@@ -241,7 +457,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
 
   private async recordAndSend(request: ApiRequest, storeAsId?: string): Promise<void> {
     const vars = await this.varsFor();
-    const substituted: ApiRequest = {
+    let substituted: ApiRequest = {
       ...request,
       url: substituteVariables(request.url, vars),
       headersText: substituteVariables(request.headersText, vars),
@@ -249,10 +465,15 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       body: substituteVariables(request.body, vars),
       graphqlQuery: request.graphqlQuery ? substituteVariables(request.graphqlQuery, vars) : undefined,
       graphqlVariables: request.graphqlVariables ? substituteVariables(request.graphqlVariables, vars) : undefined,
+      multipartParts: request.multipartParts?.map((p) => ({
+        ...p,
+        name: substituteVariables(p.name, vars),
+        value: p.value !== undefined ? substituteVariables(p.value, vars) : undefined,
+      })),
     };
     // v0.3.4: a GraphQL request always POSTs {"query","variables"} as JSON.
     let method = substituted.method;
-    let body: string | undefined = substituted.body;
+    let body: string | Buffer | undefined = substituted.body;
     if (substituted.kind === 'graphql') {
       method = 'POST';
       try { body = buildGraphqlBody(substituted.graphqlQuery || '', substituted.graphqlVariables); }
@@ -265,6 +486,32 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         substituted.headersText = substituted.headersText
           ? `${substituted.headersText}\nContent-Type: application/json`
           : 'Content-Type: application/json';
+      }
+    }
+    // v0.3.5: OAuth2 — resolve the access token (refreshing first when
+    // expired) and send it as a Bearer token. A failure to resolve is a
+    // plain message, not a send without auth.
+    if (substituted.authType === 'oauth2') {
+      const resolved = await this.resolveOAuth2(substituted);
+      if ('error' in resolved) {
+        this.view?.webview.postMessage({ type: 'response', error: resolved.error });
+        return;
+      }
+      substituted = resolved.request;
+    }
+    // v0.3.5: multipart — build the real form-data body from the parts.
+    // GraphQL requests keep their JSON body; multipart applies to REST.
+    if (substituted.kind !== 'graphql' && substituted.bodyMode === 'multipart') {
+      const built = await this.buildMultipartBodyFor(substituted);
+      if ('error' in built) {
+        this.view?.webview.postMessage({ type: 'response', error: built.error });
+        return;
+      }
+      body = built.body;
+      if (!parseHeaders(substituted.headersText).some((h) => h.key.toLowerCase() === 'content-type')) {
+        substituted.headersText = substituted.headersText
+          ? `${substituted.headersText}\nContent-Type: ${built.contentType}`
+          : `Content-Type: ${built.contentType}`;
       }
     }
     const finalUrl = buildFinalUrl(substituted.url, vars, substituted.queryText);
@@ -311,7 +558,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     // v0.3.4: captured variables sit between the environment and the row
     // values — captured wins over the environment, the row wins over both.
     const vars = await this.varsFor(extraVars);
-    const substituted: ApiRequest = {
+    let substituted: ApiRequest = {
       ...withAuth,
       url: substituteVariables(withAuth.url, vars),
       headersText: substituteVariables(withAuth.headersText, vars),
@@ -319,10 +566,15 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       body: substituteVariables(withAuth.body, vars),
       graphqlQuery: withAuth.graphqlQuery ? substituteVariables(withAuth.graphqlQuery, vars) : undefined,
       graphqlVariables: withAuth.graphqlVariables ? substituteVariables(withAuth.graphqlVariables, vars) : undefined,
+      multipartParts: withAuth.multipartParts?.map((p) => ({
+        ...p,
+        name: substituteVariables(p.name, vars),
+        value: p.value !== undefined ? substituteVariables(p.value, vars) : undefined,
+      })),
     };
     // v0.3.4: a GraphQL request always POSTs {"query","variables"} as JSON.
     let method = substituted.method;
-    let body: string | undefined = substituted.body;
+    let body: string | Buffer | undefined = substituted.body;
     if (substituted.kind === 'graphql') {
       method = 'POST';
       try { body = buildGraphqlBody(substituted.graphqlQuery || '', substituted.graphqlVariables); }
@@ -331,6 +583,24 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         substituted.headersText = substituted.headersText
           ? `${substituted.headersText}\nContent-Type: application/json`
           : 'Content-Type: application/json';
+      }
+    }
+    // v0.3.5: OAuth2 — resolve the access token (refreshing first when
+    // expired) and send it as a Bearer token.
+    if (substituted.authType === 'oauth2') {
+      const resolved = await this.resolveOAuth2(substituted);
+      if ('error' in resolved) { return { error: resolved.error }; }
+      substituted = resolved.request;
+    }
+    // v0.3.5: multipart — build the real form-data body from the parts.
+    if (substituted.kind !== 'graphql' && substituted.bodyMode === 'multipart') {
+      const built = await this.buildMultipartBodyFor(substituted);
+      if ('error' in built) { return { error: built.error }; }
+      body = built.body;
+      if (!parseHeaders(substituted.headersText).some((h) => h.key.toLowerCase() === 'content-type')) {
+        substituted.headersText = substituted.headersText
+          ? `${substituted.headersText}\nContent-Type: ${built.contentType}`
+          : `Content-Type: ${built.contentType}`;
       }
     }
     const finalUrl = buildFinalUrl(substituted.url, vars, substituted.queryText);
@@ -421,8 +691,22 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       assertions: entry.assertions.map((a) => ({ ...a })), jsonSchema: entry.jsonSchema,
       // v0.3.4: a GraphQL regression test re-sends the same GraphQL body.
       kind: entry.kind, graphqlQuery: entry.graphqlQuery, graphqlVariables: entry.graphqlVariables,
+      // v0.3.5: a multipart regression test re-sends the same parts.
+      bodyMode: entry.bodyMode,
+      multipartParts: entry.multipartParts ? entry.multipartParts.map((p) => ({ ...p })) : undefined,
     };
-    if (entry.authType !== 'none' && entry.originalRequestId) {
+    // v0.3.5: an OAuth2 regression test re-resolves its tokens by the
+    // original request id (refreshing first when expired). The tokens
+    // belong to the original login, so the snapshot becomes a Bearer
+    // request carrying the resolved token.
+    if (entry.authType === 'oauth2' && entry.originalRequestId) {
+      const resolved = await this.resolveOAuth2Token(entry.originalRequestId, entry.oauth2ExpiresAt);
+      if ('error' in resolved) {
+        return { fixed: false, passed: 0, failed: 0, error: resolved.error, details: [] };
+      }
+      snapshot.authType = 'bearer';
+      snapshot.authValue = resolved.token;
+    } else if (entry.authType !== 'none' && entry.originalRequestId) {
       try {
         const secret = await this.context.secrets.get(this.secretKey(entry.originalRequestId));
         if (secret) { snapshot.authValue = secret; }
@@ -507,12 +791,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // token exactly as a manual Send would — the tool output is status + body.
   // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
   // v0.3.2 breaking-change check (13), the v0.3.3 report + OpenAPI
-  // exports (15) and the v0.3.4 GraphQL send (16). The AI
-  // tools call the same local Ollama helpers as the sidebar; when Ollama
-  // is down they fall back to the rule-based versions and say so.
+  // exports (15), the v0.3.4 GraphQL send (16) and the v0.3.5 test-data
+  // generator (17). The AI tools call the same local Ollama helpers as
+  // the sidebar; when Ollama is down they fall back to the rule-based
+  // versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.4',
+      version: '0.3.5',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -592,7 +877,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
             existing.headersText = input.headersText ?? existing.headersText;
             existing.queryText = input.queryText ?? existing.queryText;
             existing.body = input.body ?? existing.body;
-            if (input.authType && ['none', 'bearer', 'apiKey', 'basic'].includes(input.authType)) {
+            if (input.authType && ['none', 'bearer', 'apiKey', 'basic', 'oauth2'].includes(input.authType)) {
               existing.authType = input.authType as ApiRequest['authType'];
             }
             if (input.authKeyName) { existing.authKeyName = input.authKeyName; }
@@ -613,7 +898,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const req: ApiRequest = {
           id: input.id || newId('req'), name: input.name || 'Untitled Request', method,
           url: input.url, headersText: input.headersText || '', queryText: input.queryText || '',
-          authType: (['none', 'bearer', 'apiKey', 'basic'].includes(input.authType || '') ? input.authType : 'none') as ApiRequest['authType'],
+          authType: (['none', 'bearer', 'apiKey', 'basic', 'oauth2'].includes(input.authType || '') ? input.authType : 'none') as ApiRequest['authType'],
           authValue: '', authKeyName: input.authKeyName || 'X-API-Key',
           body: input.body || '', collectionId: col.id,
         };
@@ -733,6 +1018,22 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         }
         return { text: exportCollectionOpenApi(col, lastStatuses) };
       },
+      // v0.3.5: generate realistic test data from a JSON Schema. The
+      // schema comes as text, or from a saved request's saved schema.
+      // The JSON is returned as text for review — never sent anywhere.
+      generateTestData: async (schemaText, requestId) => {
+        let schema = (schemaText || '').trim();
+        if (!schema && requestId) {
+          const req = this.findRequest(requestId);
+          schema = (req?.jsonSchema || '').trim();
+        }
+        if (!schema) {
+          return { error: 'Pass a JSON Schema as text, or a requestId of a saved request with a saved JSON Schema.' };
+        }
+        const generated = await generateTestData(this.aiSettings(), schema);
+        if (!generated.ok) { return { error: generated.error }; }
+        return { text: generated.body };
+      },
     };
   }
 
@@ -802,6 +1103,11 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         if (!request.id) { request.id = newId('req'); }
         await this.saveAuthSecret(request.id, request.authValue);
         request.authValue = '';
+        // v0.3.5: the OAuth2 client secret travels with the request from
+        // the webview but is never persisted on it — keychain only.
+        const oauth2Secret = (request as ApiRequest & { oauth2ClientSecret?: string }).oauth2ClientSecret;
+        if (oauth2Secret) { await this.saveOAuth2ClientSecret(request.id, oauth2Secret); }
+        delete (request as ApiRequest & { oauth2ClientSecret?: string }).oauth2ClientSecret;
         const targetId = request.collectionId || this.state.collections[0]?.id;
         if (!targetId) { break; }
         const target = this.state.collections.find((c) => c.id === targetId);
@@ -834,6 +1140,12 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
             const secret = request.id ? await this.context.secrets.get(this.secretKey(request.id)) : undefined;
             if (secret) { await this.context.secrets.store(this.secretKey(copyId), secret); }
           } catch { /* keychain unavailable: copy keeps no secret */ }
+          // v0.3.5: the OAuth2 client secret (config) copies over; the
+          // access/refresh tokens do not — the copy needs its own sign-in.
+          try {
+            const oauth2Secret = request.id ? await this.context.secrets.get(this.oauth2Key(request.id, 'clientSecret')) : undefined;
+            if (oauth2Secret) { await this.context.secrets.store(this.oauth2Key(copyId, 'clientSecret'), oauth2Secret); }
+          } catch { /* keychain unavailable */ }
           target.requests.push({ ...request, id: copyId, authValue: '', name: `${request.name} (copy)`, collectionId: target.id });
           await this.save();
           this.postState();
@@ -843,6 +1155,12 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       case 'deleteRequest': {
         if (!request?.id) { break; }
         try { await this.context.secrets.delete(this.secretKey(request.id)); } catch { /* ignore */ }
+        // v0.3.5: deleting a request deletes its OAuth2 keychain entries too.
+        try {
+          await this.context.secrets.delete(this.oauth2Key(request.id, 'clientSecret'));
+          await this.context.secrets.delete(this.oauth2Key(request.id, 'access'));
+          await this.context.secrets.delete(this.oauth2Key(request.id, 'refresh'));
+        } catch { /* ignore */ }
         for (const col of this.state.collections) {
           col.requests = col.requests.filter((r) => r.id !== request.id);
         }
@@ -1325,8 +1643,143 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
       }
       case 'deleteSuite':
         this.state.suites = this.state.suites.filter((s) => s.id !== msg.id);
+        // v0.3.5: monitors pointing at a deleted suite are broken, not
+        // silently dead — the sidebar says the suite is gone.
+        for (const m of this.state.monitors) {
+          if (m.suiteId === msg.id) { m.broken = true; }
+        }
         await this.save(); this.postState();
         break;
+      // v0.3.5: scheduled test runs (monitors).
+      case 'createMonitor': {
+        const suite = this.state.suites.find((s) => s.id === msg.suiteId);
+        if (!suite) {
+          this.view?.webview.postMessage({ type: 'monitorResult', ok: false, error: 'Pick a test suite first.' });
+          break;
+        }
+        const interval = Number(msg.intervalMinutes);
+        if (!MONITOR_INTERVALS.includes(interval)) {
+          this.view?.webview.postMessage({ type: 'monitorResult', ok: false, error: 'Pick one of 15 minutes, 1 hour, 6 hours or daily.' });
+          break;
+        }
+        const appended = appendMonitor(this.state.monitors, {
+          id: newId('mon'), name: suite.name, suiteId: suite.id, intervalMinutes: interval,
+          enabled: true, lastRunAt: null, lastStatus: 'never',
+        });
+        if (!appended.added) {
+          this.view?.webview.postMessage({ type: 'monitorResult', ok: false, error: 'You already have 10 monitors — delete one before adding another.' });
+          break;
+        }
+        this.state.monitors = appended.monitors;
+        await this.save(); this.postState();
+        this.view?.webview.postMessage({ type: 'monitorResult', ok: true, name: suite.name });
+        break;
+      }
+      case 'deleteMonitor':
+        this.state.monitors = this.state.monitors.filter((m) => m.id !== msg.id);
+        await this.save(); this.postState();
+        break;
+      case 'toggleMonitor': {
+        const m = this.state.monitors.find((x) => x.id === msg.id);
+        if (m) { m.enabled = !m.enabled; await this.save(); this.postState(); }
+        break;
+      }
+      case 'runMonitorNow': {
+        const m = this.state.monitors.find((x) => x.id === msg.id);
+        if (!m) { break; }
+        const suite = this.state.suites.find((s) => s.id === m.suiteId);
+        if (!suite) { m.broken = true; await this.save(); this.postState(); break; }
+        m.broken = false;
+        const summary = await this.runSuiteInternal(suite);
+        m.lastRunAt = new Date().toISOString();
+        m.lastStatus = summary.failed > 0 ? 'fail' : 'pass';
+        await this.save(); this.postState();
+        break;
+      }
+      // v0.3.5: OAuth2 sign-in / sign-out / status. The sidebar gets the
+      // result back and shows it — no notification popups.
+      case 'oauth2SignIn': {
+        const saved = request?.id ? this.findRequest(request.id) : undefined;
+        const req = saved || request;
+        if (!req) {
+          this.view?.webview.postMessage({ type: 'oauth2Status', ok: false, error: 'Save the request first, then sign in.' });
+          break;
+        }
+        const result = await this.oauth2SignIn(req);
+        this.view?.webview.postMessage({
+          type: 'oauth2Status', ok: result.ok,
+          signedIn: result.ok, expiresInMs: result.ok ? result.expiresInMs : undefined,
+          error: result.ok ? undefined : result.error,
+        });
+        break;
+      }
+      case 'oauth2SignOut': {
+        const saved = request?.id ? this.findRequest(request.id) : undefined;
+        const req = saved || request;
+        if (req?.id) {
+          try {
+            await this.context.secrets.delete(this.oauth2Key(req.id, 'access'));
+            await this.context.secrets.delete(this.oauth2Key(req.id, 'refresh'));
+          } catch { /* ignore */ }
+          const target = this.findRequest(req.id);
+          if (target) { delete target.oauth2ExpiresAt; await this.save(); this.postState(); }
+        }
+        this.view?.webview.postMessage({ type: 'oauth2Status', ok: true, signedIn: false });
+        break;
+      }
+      case 'oauth2StatusRequest': {
+        const saved = typeof msg.requestId === 'string' ? this.findRequest(msg.requestId) : undefined;
+        if (!saved) {
+          this.view?.webview.postMessage({ type: 'oauth2Status', ok: true, signedIn: false });
+          break;
+        }
+        let access: string | undefined;
+        try { access = await this.context.secrets.get(this.oauth2Key(saved.id, 'access')); } catch { /* ignore */ }
+        const expiresInMs = saved.oauth2ExpiresAt ? saved.oauth2ExpiresAt - Date.now() : null;
+        this.view?.webview.postMessage({ type: 'oauth2Status', ok: true, signedIn: !!access, expiresInMs });
+        break;
+      }
+      // v0.3.5: AI-generated realistic test data. Schema source order: the
+      // request's saved schema, else the JSON Schema box, else inferred
+      // from the last response. The result is shown for review first —
+      // the webview only applies it to the body on confirm.
+      case 'aiGenerateTestData': {
+        const boxSchema = String(msg.schemaText || '').trim();
+        const savedSchema = request?.jsonSchema && request.jsonSchema.trim() ? request.jsonSchema : '';
+        let schemaText = savedSchema || boxSchema;
+        if (!schemaText) {
+          const last = request?.id ? this.lastResponses.get(request.id) : undefined;
+          const result = (msg.result as HttpResult | undefined) || last?.result;
+          if (result) {
+            try { schemaText = JSON.stringify(inferSchemaFromValue(JSON.parse(result.bodyText)), null, 2); } catch { /* not JSON: nothing to infer from */ }
+          }
+        }
+        if (!schemaText) {
+          this.view?.webview.postMessage({ type: 'testDataResult', ok: false, error: 'No schema to generate against — paste a JSON Schema in the JSON Schema box, save one on this request, or send the request first so one can be inferred from its response.' });
+          break;
+        }
+        const generated = await generateTestData(this.aiSettings(), schemaText);
+        this.view?.webview.postMessage({
+          type: 'testDataResult', ok: generated.ok,
+          body: generated.ok ? generated.body : undefined,
+          source: generated.ok ? generated.source : undefined,
+          error: generated.ok ? undefined : generated.error,
+        });
+        break;
+      }
+      // v0.3.5: pick a file for a multipart part. Only the editor's file
+      // dialog — a pasted path is never read from disk.
+      case 'pickMultipartFile': {
+        const index = Number(msg.index);
+        const picked = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectMany: false, openLabel: 'Use this file' });
+        if (picked && picked.length > 0) {
+          this.view?.webview.postMessage({
+            type: 'multipartFilePicked', index,
+            filePath: picked[0].fsPath, fileName: path.basename(picked[0].fsPath),
+          });
+        }
+        break;
+      }
       case 'runSuite': {
         const suite = this.state.suites.find((s) => s.id === msg.id);
         if (!suite) { break; }
@@ -1478,7 +1931,7 @@ export function activate(context: vscode.ExtensionContext): void {
       activeEnvId: environments[0].id,
       history: [],
       suites: [], testRuns: [], mocks: [], regressionTests: [],
-      capturedVariables: [], responseTimes: {},
+      capturedVariables: [], responseTimes: {}, monitors: [],
     };
   }
   // Ensure the Custom collection exists even for states seeded earlier.
@@ -1494,9 +1947,16 @@ export function activate(context: vscode.ExtensionContext): void {
   // v0.3.4: captured variables and response-time history for states saved by earlier versions.
   if (!Array.isArray(state.capturedVariables)) { state.capturedVariables = []; }
   if (!state.responseTimes || typeof state.responseTimes !== 'object') { state.responseTimes = {}; }
+  // v0.3.5: monitors for states saved by earlier versions. Any monitor
+  // whose suite is gone is flagged broken on the first run (never fails
+  // silently), and the sidebar shows it as such.
+  if (!Array.isArray(state.monitors)) { state.monitors = []; }
+  for (const m of state.monitors) {
+    if (m.suiteId && !state.suites.some((s) => s.id === m.suiteId)) { m.broken = true; }
+  }
   const provider = new ApiStudioProvider(context, state);
   context.subscriptions.push(
-    { dispose: () => { provider.stopMockServer(); provider.stopMcpServer(); provider.stopSse(); } },
+    { dispose: () => { provider.stopMockServer(); provider.stopMcpServer(); provider.stopSse(); provider.stopMonitors(); } },
     vscode.window.registerWebviewViewProvider('apiStudio.main', provider),
     vscode.commands.registerCommand('apiStudio.open', async () => {
       await vscode.commands.executeCommand('apiStudio.main.focus');

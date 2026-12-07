@@ -6,7 +6,7 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.4-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.5-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
 [![Downloads](https://img.shields.io/badge/Downloads-1398-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
@@ -24,7 +24,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.4 |
+| **Version** | 0.3.5 |
 | **Downloads** | 1398 on Open VSX (18 Nov 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
@@ -38,14 +38,23 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.4.vsix / apidiya-antigravity-0.3.4.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.5.vsix / apidiya-antigravity-0.3.5.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### Latest: GraphQL, response chaining, response-time trends, response diffs (v0.3.4)
+### Latest: scheduled test runs, OAuth2 login, AI test data, multipart uploads (v0.3.5)
+
+- **Scheduled test runs (monitors):** the **Monitors** section re-runs a saved test suite on a timer while the editor is open — every 15 minutes, every hour, every 6 hours, or daily. Create one from any saved suite, then the list shows the last status (green pass / red fail + when it last ran), with **Run now**, **Enable / Disable** and **Delete** on each monitor. Each monitor run is recorded as a test run, exactly like a manual suite run. 10 monitors at most. A monitor whose suite was deleted shows as broken ("its suite was deleted") instead of failing silently. No popups or notification spam — the status lives in the sidebar only.
+- **OAuth2 login (authorization code + PKCE):** pick **OAuth2 (authorization code + PKCE)** in the Auth dropdown and fill in the authorization URL, token URL, client ID and scopes (space-separated); the client secret is optional. **Sign in with OAuth2** opens the provider in your system browser with a PKCE S256 code challenge and a random state; a localhost listener on 127.0.0.1 catches the redirect, verifies the state, exchanges the code for tokens and stops right after. The sidebar shows the token status (signed in / expires in), and **Sign out** clears the tokens. Sending a request with OAuth2 auth attaches the access token as a Bearer token, refreshing it first when it is expired and a refresh token exists; if the refresh fails, the request fails with a plain message saying to sign in again. The client secret, access token and refresh token live **only in your OS keychain** — never in saved requests, history or MCP results.
+- **AI-generated realistic test data:** **Generate test data** sits next to the request body box. It takes the request's saved JSON Schema when one is present, otherwise a pasted schema from the JSON Schema box, otherwise a schema inferred from the last response, and asks your local Ollama for a realistic JSON body matching it — believable names, emails, dates and numbers that fit the field names. When Ollama is unavailable the rule-based fallback generates simple plausible values from the schema and says so. The generated JSON is shown for review first and is applied to the body only when you press **Use this body** — never auto-applied. MCP tool `apidiya_generate_test_data` does the same (schema text, or a request id) and returns the JSON as text.
+- **Multipart file-upload bodies:** pick **Multipart (form-data)** in the body mode dropdown and add part rows — a text field (name + value) or a file (name + a file chosen with the editor's file dialog). Sending builds a real `multipart/form-data` body — boundary, text parts, file parts with filename and content type — and the response flows through the same viewer, assertions, history and test runs as any other body. `{{variables}}` substitute in part names and text values, the same as in the URL and body.
+- **MCP — 17 tools:** one new tool, `apidiya_generate_test_data` (a JSON Schema as text, or a requestId of a saved request with a saved schema; returns the generated JSON as text for review). Tool results never include secrets.
+- **Honest limits:** monitors run only while the editor is open — they do not run when the editor is closed, and a monitor that came due while it was closed runs within a minute of the sidebar opening. OAuth2 needs a provider that supports authorization code + PKCE and a localhost redirect; some providers do not, and ApiDiya cannot sign in to those. The generated test data is generated — check it before using it, especially for required fields and formats. Multipart files must be picked through the file dialog; the extension never reads arbitrary paths, and a file that was moved or deleted after picking must be picked again.
+
+### GraphQL, response chaining, response-time trends, response diffs (v0.3.4)
 
 - **GraphQL support:** a request can now be a GraphQL request instead of REST — pick GraphQL in the builder and you get a Query box (query or mutation) and a Variables box (a JSON object) instead of the body box. Sending POSTs `{"query": ..., "variables": ...}` as JSON to the endpoint URL, and the response flows through the same viewer, assertions, history and test runs as REST. **Fetch schema (introspection)** sends the standard introspection query to the same endpoint and lists the type names it finds (100 at most). An endpoint that refuses introspection says so plainly. A response with a GraphQL `errors` array counts as a failed result for assertions and test runs even when the HTTP status is 200 — the failure summary names the first GraphQL error message.
 - **Chain responses into the next request:** after any send, **Capture as variable** takes a JSON path of the last response (e.g. `$.token`, `$.data.user.id`) and a variable name, and that value becomes a `{{variable}}` usable in any later request's URL, headers, query or body. A request can also carry one **auto-capture rule** (JSON path → variable name) that runs automatically after every send of that request; the sidebar shows it and lets you remove it. Captured values win over environment values, and data-driven row values win over both. A captured value is usually a token, so it is stored in your **OS keychain** — never in saved requests, history or test runs — and the sidebar shows only the first 4 characters + •••. The **Captured variables** list has a delete action per variable. Deleting a request deletes its auto-capture rule.
@@ -147,7 +156,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.4.vsix / apidiya-antigravity-0.3.4.vsix`.
+The packaged file is `apidiya-vscode-0.3.5.vsix / apidiya-antigravity-0.3.5.vsix`.
 
 ---
 

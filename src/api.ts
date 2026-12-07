@@ -9,7 +9,7 @@ export interface HeaderPair { key: string; value: string; }
 export interface ApiRequest {
   id: string; name: string; method: HttpMethod; url: string;
   headersText: string; queryText: string;
-  authType: 'none' | 'bearer' | 'apiKey' | 'basic';
+  authType: 'none' | 'bearer' | 'apiKey' | 'basic' | 'oauth2';
   authValue: string; authKeyName: string; body: string;
   collectionId: string;
   assertions?: Assertion[];
@@ -23,6 +23,38 @@ export interface ApiRequest {
   graphqlVariables?: string;
   /** Optional auto-capture rule: after every send, take the value at jsonPath and store it as {{variable}}. */
   captureRule?: { jsonPath: string; variable: string };
+  // v0.3.5: OAuth2 (authorization code + PKCE). The config is saved on
+  // the request; the client secret, access token and refresh token live
+  // ONLY in the OS keychain — never here, never in history, never in
+  // MCP results. oauth2ExpiresAt is a timestamp, not a secret, so it
+  // may live on the request. oauth2ClientSecret is sent by the webview
+  // only; the host stores it in the keychain and strips it before saving.
+  oauth2AuthorizationUrl?: string;
+  oauth2TokenUrl?: string;
+  oauth2ClientId?: string;
+  oauth2Scopes?: string;
+  oauth2ClientSecret?: string;
+  /** Epoch ms when the current OAuth2 access token expires, when known. */
+  oauth2ExpiresAt?: number;
+  // v0.3.5: multipart file-upload bodies. 'raw' (default) is the existing
+  // JSON/raw body box; 'multipart' sends the parts below as
+  // multipart/form-data. A file part's filePath comes ONLY from the
+  // editor's file picker — the webview never lets a path be typed, and
+  // the host never reads a path that was pasted.
+  bodyMode?: 'raw' | 'multipart';
+  multipartParts?: MultipartPart[];
+}
+
+/** One part of a multipart/form-data body: a text field, or a file. */
+export interface MultipartPart {
+  name: string;
+  kind: 'text' | 'file';
+  /** Text fields only. */
+  value?: string;
+  /** File parts only: the path the user picked in the file dialog. */
+  filePath?: string;
+  /** File parts only: the file name sent in the part (defaults to the picked file's name). */
+  fileName?: string;
 }
 export interface ApiCollection { id: string; name: string; requests: ApiRequest[]; }
 export interface Environment { id: string; name: string; variables: Record<string, string>; }
@@ -116,9 +148,9 @@ export function prettyPrint(bodyText: string): string {
   try { return JSON.stringify(JSON.parse(bodyText), null, 2); } catch { return bodyText; }
 }
 
-/** Send one HTTP request with a 30 second timeout. Body is data only, never executed. */
+/** Send one HTTP request with a 30 second timeout. Body is data only, never executed. A Buffer body (multipart) is sent as-is. */
 export async function sendHttp(
-  method: HttpMethod, url: string, headers: HeaderPair[], body: string | undefined,
+  method: HttpMethod, url: string, headers: HeaderPair[], body: string | Buffer | undefined,
 ): Promise<HttpResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
@@ -1242,7 +1274,7 @@ export interface RegressionTest {
   headersText: string;
   queryText: string;
   body: string;
-  authType: 'none' | 'bearer' | 'apiKey' | 'basic';
+  authType: 'none' | 'bearer' | 'apiKey' | 'basic' | 'oauth2';
   authKeyName: string;
   assertions: Assertion[];
   jsonSchema?: string;
@@ -1254,6 +1286,11 @@ export interface RegressionTest {
   originalRequestId?: string;
   failedAt: string;
   summary: string;
+  /** v0.3.5: a multipart regression test re-sends the same parts (file paths are re-read from the picker-chosen files). */
+  bodyMode?: 'raw' | 'multipart';
+  multipartParts?: MultipartPart[];
+  /** v0.3.5: an OAuth2 regression test re-resolves its tokens by the original request id; the expiry rides along so refresh can be decided. */
+  oauth2ExpiresAt?: number;
 }
 
 /** One short line describing a failure: status/error plus the first failed assertions. Capped at 200 characters. */
@@ -1298,6 +1335,9 @@ export function buildRegressionEntry(
     originalRequestId: request.id && !request.id.startsWith('tmp') ? request.id : undefined,
     failedAt: new Date().toISOString(),
     summary: summariseTestFailure(result, error, details),
+    bodyMode: request.bodyMode,
+    multipartParts: request.multipartParts ? request.multipartParts.map((p) => ({ ...p })) : undefined,
+    oauth2ExpiresAt: request.oauth2ExpiresAt,
   };
 }
 
@@ -1779,4 +1819,262 @@ export function diffResponses(previousBody: string, currentBody: string): DiffRe
     lines,
     truncated,
   };
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.5: scheduled test runs (monitors), OAuth2 login (authorization
+// code + PKCE), and multipart file-upload bodies. All pure: no vscode
+// import, no user script is ever executed. The OAuth2 token exchange
+// talks only to the provider's own token URL, and only the host ever
+// holds tokens — this file only builds URLs, PKCE values and token
+// request bodies. Multipart parts are data only: file bytes are read by
+// the host from files the user picked in the file dialog, never from a
+// pasted path.
+// ---------------------------------------------------------------------------
+
+import { createHash, randomBytes } from 'node:crypto';
+
+// --- Monitors -------------------------------------------------------------
+// A monitor runs a saved suite on a schedule while the editor is open.
+// The host owns the timer and the running; this file only answers "is it
+// due?" and enforces the cap, so both are unit-testable.
+
+export interface Monitor {
+  id: string;
+  name: string;
+  suiteId: string;
+  /** Minutes between runs: 15, 60, 360 or 1440. */
+  intervalMinutes: number;
+  enabled: boolean;
+  /** ISO timestamp of the last run, or null when it has never run. */
+  lastRunAt: string | null;
+  lastStatus: 'pass' | 'fail' | 'never';
+  /** True when the suite it points at was deleted. Set by the host. */
+  broken?: boolean;
+}
+
+export const MONITOR_INTERVALS = [15, 60, 360, 1440];
+export const MAX_MONITORS = 10;
+
+/** True when an enabled monitor is due to run now. Never throws. */
+export function isMonitorDue(monitor: Monitor, nowMs: number = Date.now()): boolean {
+  if (!monitor.enabled) { return false; }
+  if (!monitor.lastRunAt) { return true; }
+  const last = Date.parse(monitor.lastRunAt);
+  if (Number.isNaN(last)) { return true; }
+  return nowMs - last >= monitor.intervalMinutes * 60_000;
+}
+
+/** Append a monitor, enforcing the cap of 10. Returns added:false when full — nothing is dropped silently. */
+export function appendMonitor(monitors: Monitor[], monitor: Monitor): { monitors: Monitor[]; added: boolean } {
+  if (monitors.length >= MAX_MONITORS) { return { monitors, added: false }; }
+  return { monitors: [...monitors, monitor], added: true };
+}
+
+/** The monitors whose suite no longer exists (by id), so the host can flag them as broken instead of failing silently. */
+export function findBrokenMonitors(monitors: Monitor[], suiteIds: string[]): Monitor[] {
+  const known = new Set(suiteIds);
+  return monitors.filter((m) => !known.has(m.suiteId));
+}
+
+// --- OAuth2 (authorization code + PKCE) -----------------------------------
+// Pure helpers only. The host owns the localhost callback listener, the
+// browser redirect and the keychain storage. Nothing here ever holds a
+// token: exchange/refresh take the values in and return the token out,
+// and the host stores it.
+
+export interface OAuth2Token {
+  accessToken: string;
+  refreshToken?: string;
+  /** Epoch ms when the access token expires, or null when the provider gave no expiry. */
+  expiresAt: number | null;
+  tokenType: string;
+}
+
+/** A random PKCE code verifier: 43 characters from the unreserved set (RFC 7636 allows 43–128). 32 random bytes base64url-encoded without padding are exactly 43 characters. */
+export function createPkceVerifier(): string {
+  return base64UrlEncode(randomBytes(32));
+}
+
+/** base64url-encode bytes, with no padding (RFC 7636 §4.2). */
+function base64UrlEncode(data: Buffer): string {
+  return data.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** The S256 code challenge for a verifier: base64url(SHA-256(verifier)). */
+export function pkceChallenge(verifier: string): string {
+  return base64UrlEncode(createHash('sha256').update(verifier, 'utf8').digest());
+}
+
+/** Build the authorization URL the user's browser opens. The state value must be random per login; the host generates and checks it. */
+export function buildOAuth2AuthorizeUrl(
+  authorizationUrl: string, clientId: string, redirectUri: string, scopes: string, state: string, codeChallenge: string,
+): string {
+  const url = new URL(authorizationUrl);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  if (scopes.trim()) { url.searchParams.set('scope', scopes.trim()); }
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return url.toString();
+}
+
+/**
+ * Parse the localhost callback URL after the provider redirects back.
+ * Verifies the state matches the one sent (a mismatch means the redirect
+ * did not come from this login — it is rejected, never trusted), surfaces
+ * a provider error, and returns the authorization code. Throws a readable
+ * Error on any problem.
+ */
+export function parseOAuth2CallbackUrl(callbackUrl: string, expectedState: string): { code: string } {
+  let url: URL;
+  try { url = new URL(callbackUrl); } catch { throw new Error('The OAuth2 callback URL could not be read.'); }
+  const error = url.searchParams.get('error');
+  if (error) {
+    const detail = url.searchParams.get('error_description');
+    throw new Error(`The provider refused the sign-in (${error}${detail ? `: ${detail}` : ''}).`);
+  }
+  const state = url.searchParams.get('state');
+  if (state !== expectedState) {
+    throw new Error('The sign-in reply did not match this login (state mismatch) — it was rejected. Try signing in again.');
+  }
+  const code = url.searchParams.get('code');
+  if (!code) { throw new Error('The provider redirected back without an authorization code.'); }
+  return { code };
+}
+
+/** True when the access token is expired (or expiring within the 30-second leeway). A token with no expiry never expires. */
+export function isOAuth2TokenExpired(token: { expiresAt: number | null }, nowMs: number = Date.now()): boolean {
+  if (token.expiresAt === null || token.expiresAt === undefined) { return false; }
+  return nowMs >= token.expiresAt - 30_000;
+}
+
+export type OAuth2TokenResult = { ok: true; token: OAuth2Token } | { ok: false; error: string };
+
+function parseOAuth2TokenResponse(bodyText: string, status: number): OAuth2TokenResult {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch {
+    return { ok: false, error: `The token endpoint answered with HTTP ${status} and a body that is not JSON.` };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: `The token endpoint answered with HTTP ${status} and an unexpected body.` };
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (status < 200 || status >= 300) {
+    const code = typeof rec.error === 'string' ? rec.error : `HTTP ${status}`;
+    const detail = typeof rec.error_description === 'string' ? rec.error_description : '';
+    return { ok: false, error: `The token endpoint refused the request (${code}${detail ? `: ${detail}` : ''}).` };
+  }
+  if (typeof rec.access_token !== 'string' || !rec.access_token) {
+    return { ok: false, error: 'The token endpoint answered without an access token.' };
+  }
+  const expiresIn = typeof rec.expires_in === 'number' ? rec.expires_in : null;
+  return {
+    ok: true,
+    token: {
+      accessToken: rec.access_token,
+      refreshToken: typeof rec.refresh_token === 'string' ? rec.refresh_token : undefined,
+      expiresAt: expiresIn !== null ? Date.now() + expiresIn * 1000 : null,
+      tokenType: typeof rec.token_type === 'string' ? rec.token_type : 'Bearer',
+    },
+  };
+}
+
+async function postOAuth2TokenRequest(
+  tokenUrl: string, params: Record<string, string>,
+): Promise<OAuth2TokenResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const body = new URLSearchParams(params).toString();
+    const response = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+      signal: controller.signal,
+    });
+    return parseOAuth2TokenResponse(await response.text(), response.status);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `Could not reach the token endpoint at ${tokenUrl} (${message}).` };
+  } finally { clearTimeout(timer); }
+}
+
+/** Exchange an authorization code for tokens (authorization_code grant). */
+export async function exchangeOAuth2Code(
+  tokenUrl: string,
+  opts: { clientId: string; clientSecret?: string; code: string; redirectUri: string; codeVerifier: string },
+): Promise<OAuth2TokenResult> {
+  const params: Record<string, string> = {
+    grant_type: 'authorization_code',
+    code: opts.code,
+    redirect_uri: opts.redirectUri,
+    client_id: opts.clientId,
+    code_verifier: opts.codeVerifier,
+  };
+  if (opts.clientSecret) { params.client_secret = opts.clientSecret; }
+  return postOAuth2TokenRequest(tokenUrl, params);
+}
+
+/** Get a fresh access token from a refresh token (refresh_token grant). */
+export async function refreshOAuth2Token(
+  tokenUrl: string,
+  opts: { clientId: string; clientSecret?: string; refreshToken: string },
+): Promise<OAuth2TokenResult> {
+  const params: Record<string, string> = {
+    grant_type: 'refresh_token',
+    refresh_token: opts.refreshToken,
+    client_id: opts.clientId,
+  };
+  if (opts.clientSecret) { params.client_secret = opts.clientSecret; }
+  return postOAuth2TokenRequest(tokenUrl, params);
+}
+
+// --- Multipart file-upload bodies ----------------------------------------
+// Build a real multipart/form-data body from text and file parts. The
+// caller supplies file bytes (read by the host from files the user
+// picked in the file dialog); this function only assembles the body.
+// Names and file names are stripped of quotes and line breaks so a
+// part can never break out of its own headers. A fixed boundary can be
+// passed in (tests do); otherwise one is generated.
+
+export type MultipartInputPart =
+  | { name: string; value: string }
+  | { name: string; fileName: string; contentType: string; content: Buffer };
+
+function multipartSafe(value: string): string {
+  return value.replace(/["\r\n]/g, '');
+}
+
+function randomBoundary(): string {
+  return `----apidiya-${randomBytes(16).toString('hex')}`;
+}
+
+/** Assemble a multipart/form-data body. Returns the raw bytes and the Content-Type header value. */
+export function buildMultipartBody(
+  parts: MultipartInputPart[], boundary: string = randomBoundary(),
+): { body: Buffer; contentType: string } {
+  const chunks: Buffer[] = [];
+  for (const part of parts) {
+    const name = multipartSafe(part.name);
+    if (!name) { continue; }
+    if ('value' in part) {
+      chunks.push(Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${part.value}\r\n`,
+        'utf8',
+      ));
+    } else {
+      const fileName = multipartSafe(part.fileName || 'file');
+      chunks.push(Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${fileName}"\r\nContent-Type: ${part.contentType || 'application/octet-stream'}\r\n\r\n`,
+        'utf8',
+      ));
+      chunks.push(part.content);
+      chunks.push(Buffer.from('\r\n', 'utf8'));
+    }
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
 }

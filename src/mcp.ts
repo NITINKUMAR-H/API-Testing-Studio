@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.4.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.5.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -9,8 +9,8 @@
 //
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
 // the 2 earlier extras (list requests, send one-off request), the v0.3.2
-// breaking-change check, the v0.3.3 report + OpenAPI exports, and the
-// v0.3.4 GraphQL send: 16 in total.
+// breaking-change check, the v0.3.3 report + OpenAPI exports, the v0.3.4
+// GraphQL send, and the v0.3.5 test-data generator: 17 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
@@ -71,6 +71,7 @@ export interface McpContext {
   checkBreakingChanges(requestId: string): Promise<McpBreakingResult | { error: string }>;
   exportReport(runId?: string): { text: string } | { error: string };
   exportOpenApi(collectionId: string): { text: string } | { error: string };
+  generateTestData(schemaText?: string, requestId?: string): Promise<{ text: string } | { error: string }>;
 }
 
 const TOOLS = [
@@ -181,6 +182,16 @@ const TOOLS = [
         url: { type: 'string' }, query: { type: 'string' }, variables: { type: 'string' },
       },
       required: ['url', 'query'],
+    },
+  },
+  {
+    name: 'apidiya_generate_test_data',
+    description: 'Generate one realistic JSON body matching a JSON Schema: believable names, emails, dates and numbers that fit the field names. Pass a schema as text, or a requestId of a saved request with a saved JSON Schema. Uses local AI (Ollama) when it is running, otherwise labelled rule-based values generated from the schema. The JSON is returned as text for review — it is never sent anywhere. No secrets are included.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schema: { type: 'string' }, requestId: { type: 'string' },
+      },
     },
   },
 ];
@@ -342,6 +353,14 @@ export async function handleMcpMessage(
           );
           if (r.error) { return respond(textResult(`Error: ${r.error}`, true)); }
           return respond(textResult(`Status: ${r.status} ${r.statusText || ''}\n\n${r.bodyText || ''}`));
+        }
+        if (name === 'apidiya_generate_test_data') {
+          const r = await ctx.generateTestData(
+            args.schema !== undefined ? String(args.schema) : undefined,
+            args.requestId !== undefined ? String(args.requestId) : undefined,
+          );
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(r.text));
         }
         return fail(-32602, `Unknown tool: ${name}`);
       }
