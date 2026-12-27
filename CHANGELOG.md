@@ -1,5 +1,35 @@
 # ApiDiya changelog
 
+## 0.3.6
+
+- **Shareable HTML collection-run report:** "Export HTML report" on any recent test run saves one self-contained `.html` file (inline CSS, no scripts, no external resources) with pass/fail per request, HTTP status, response times, assertion results, breaking-change counts and summary cards (average/slowest response, SLA breaches). No secrets are ever included. The Markdown report now also lists each request's response time and SLA verdict.
+- **Environment import/export with secrets excluded:** export all environments as JSON with every secret-looking variable (token, password, api_key, auth, credential, …) left out and named; import an ApiDiya environment export or a Postman environment file, with secret-looking variables dropped on import too. Real secrets stay in the request Auth field, in the OS keychain, local only.
+- **Response-time SLA assertion:** a per-request SLA limit (ms) in the Assertions section; single, suite, data-driven, monitor and regression runs fail the request when a response crosses the limit.
+
+## 0.3.5
+
+- **Scheduled test runs (monitors):** re-run a saved suite on a timer (15 min / 1 h / 6 h / daily) while the editor is open, with last status in the sidebar; each monitor run is recorded as a test run. 10 monitors at most; a monitor whose suite was deleted shows as broken.
+- **OAuth2 login (authorization code + PKCE):** sign in through the system browser with a localhost redirect listener and state check; access token attached as Bearer, refreshed when expired. Client secret and tokens live only in the OS keychain.
+- **AI-generated realistic test data:** generate a JSON body from a saved/pasted/inferred schema with local Ollama (rule-based fallback, labelled), shown for review before use. New MCP tool `apidiya_generate_test_data` (17 tools).
+- **Multipart file-upload bodies:** text and file parts sent as real `multipart/form-data`; files are picked through the editor's file dialog only.
+
+## 0.3.4
+
+- **GraphQL requests:** query + variables boxes, POSTs `{"query", "variables"}`; fetch schema via introspection; a GraphQL `errors` array fails the result even on HTTP 200. New MCP tool `apidiya_send_graphql` (16 tools).
+- **Response chaining:** capture a JSON-path value from a response as a `{{variable}}` (manually or by auto-capture rule); values live in the OS keychain and are shown masked.
+- **Response-time trends** per request (fastest/slowest/average, direction vs previous run) and **compare last two responses** with a line diff.
+
+## 0.3.3
+
+- **Plain-words failure explanations** on every failed result (local Ollama, or the labelled rule-based explainer): What happened / Most likely cause / Check next.
+- **Smart assertions** generated from a whole sample response (nested paths, array items, content-type), up to 15, each passing against the sample.
+- **Regression tests** saved from past failures (snapshot without secrets), re-run to check Fixed / Still failing.
+- **Exports:** Markdown test report per run and collection-as-OpenAPI export, neither containing secrets. MCP tools `apidiya_export_report` and `apidiya_export_openapi` (15 tools).
+
+## 0.3.2
+
+- **Breaking-change detection:** a request with a saved JSON Schema is checked against the live response on every send and test run — missing required fields, type changes and out-of-enum values are breaking; new optional properties are not. Save the current response as the baseline schema in one click. Suite and data-driven runs report breaking counts. MCP tool `apidiya_check_breaking_changes` (13 tools).
+
 ## 0.3.1
 
 - **AI mock responses from an OpenAPI schema:** "Generate with AI" on any mock (sidebar, Mock server section) — or the `ApiDiya: Generate mock response with AI` command from the Command Palette — asks your local Ollama server for a realistic response body matching the endpoint's OpenAPI schema, and saves it as the mock's response.

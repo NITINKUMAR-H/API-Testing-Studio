@@ -7,11 +7,11 @@ import {
   MockEndpoint, Monitor, MultipartInputPart, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
   buildGraphqlBody, buildHeaders, buildMultipartBody, buildOAuth2AuthorizeUrl, buildRegressionEntry, checkBreakingChangesAgainstSchema,
   countSchemaProperties, createPkceVerifier, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
-  evaluateRegressionSnapshot, exchangeOAuth2Code, exportCollectionOpenApi, exportTestReportMarkdown, extractJsonPathValue,
+  evaluateRegressionSnapshot, exchangeOAuth2Code, evaluateSlaAssertion, exportCollectionOpenApi, exportEnvironmentsJson, exportTestReportHtml, exportTestReportMarkdown, extractJsonPathValue,
   findBrokenMonitors, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
   inferSchemaFromValue, isMonitorDue, isOAuth2TokenExpired, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
-  parseHeaders, parseImportedCollections, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
-  refreshOAuth2Token, seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
+  parseHeaders, parseImportedCollections, parseImportedEnvironments, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
+  refreshOAuth2Token, sanitiseSlaMs, seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
   validateResponseAgainstSchema, appendMonitor, appendResponseTimeEntry,
   GRAPHQL_INTROSPECTION_QUERY, MONITOR_INTERVALS,
 } from './api';
@@ -637,6 +637,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const details = evaluateAssertions(outcome.result, req.assertions || []);
         const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, req.jsonSchema);
         if (schemaDetail) { details.push(schemaDetail); }
+        // v0.3.6: a response over the request's SLA limit fails the test.
+        const slaDetail = evaluateSlaAssertion(outcome.result, req.slaMs);
+        if (slaDetail) { details.push(slaDetail); }
         // v0.3.4: a GraphQL "errors" array fails the result even on HTTP 200.
         const gqlDetail = req.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
         if (gqlDetail) { details.push(gqlDetail); }
@@ -645,6 +648,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           requestId: req.id, requestName: req.name, status: outcome.result.status,
           passed: details.filter((d) => d.passed).length, failed: details.filter((d) => !d.passed).length, details,
           breakingChanges: breaking ?? undefined,
+          timeMs: outcome.result.timeMs, slaMs: sanitiseSlaMs(req.slaMs),
         });
       }
     }
@@ -797,7 +801,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.5',
+      version: '0.3.6',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -1108,6 +1112,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const oauth2Secret = (request as ApiRequest & { oauth2ClientSecret?: string }).oauth2ClientSecret;
         if (oauth2Secret) { await this.saveOAuth2ClientSecret(request.id, oauth2Secret); }
         delete (request as ApiRequest & { oauth2ClientSecret?: string }).oauth2ClientSecret;
+        request.slaMs = sanitiseSlaMs(request.slaMs);
         const targetId = request.collectionId || this.state.collections[0]?.id;
         if (!targetId) { break; }
         const target = this.state.collections.find((c) => c.id === targetId);
@@ -1236,6 +1241,8 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           const details = evaluateAssertions(outcome.result, (request as ApiRequest & { assertions?: Assertion[] }).assertions || []);
           const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, request.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
+          const slaDetail = evaluateSlaAssertion(outcome.result, request.slaMs);
+          if (slaDetail) { details.push(slaDetail); }
           // v0.3.4: a GraphQL "errors" array fails the result even on HTTP 200.
           const gqlDetail = request.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
           if (gqlDetail) { details.push(gqlDetail); }
@@ -1461,6 +1468,8 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         if (result) {
           const schemaDetail = evaluateJsonSchemaAssertion(result, req.jsonSchema);
           if (schemaDetail) { details.push(schemaDetail); }
+          const slaDetail = evaluateSlaAssertion(result, req.slaMs);
+          if (slaDetail) { details.push(slaDetail); }
           // v0.3.4: a GraphQL "errors" array is part of the failure, even on HTTP 200.
           const gqlDetail = req.kind === 'graphql' ? graphqlErrorDetail(result) : null;
           if (gqlDetail) { details.push(gqlDetail); }
@@ -1495,6 +1504,60 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           break;
         }
         this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exportTestReportMarkdown(run), copy: true });
+        break;
+      }
+      // --- v0.3.6: shareable HTML report + environment import/export ---
+      // The HTML report is one self-contained file (no scripts, no
+      // external resources, no secrets) saved through the editor's save
+      // dialog. Environment export excludes every secret-looking
+      // variable; import drops them too. Secrets stay in the keychain.
+      case 'exportTestReportHtml': {
+        const run = this.state.testRuns.find((r) => r.id === msg.runId);
+        if (!run) {
+          this.view?.webview.postMessage({ type: 'exportResult', ok: false, error: 'That test run is no longer available.' });
+          break;
+        }
+        const safeName = run.suiteName.replace(/[^A-Za-z0-9 _-]/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'suite';
+        const target = await vscode.window.showSaveDialog({
+          title: 'Save ApiDiya HTML test report',
+          defaultUri: vscode.Uri.file(`apidiya-report-${safeName}.html`),
+          filters: { 'HTML report': ['html'] },
+        });
+        if (!target) { break; }
+        try {
+          await vscode.workspace.fs.writeFile(target, Buffer.from(exportTestReportHtml(run), 'utf8'));
+          this.view?.webview.postMessage({ type: 'exportResult', ok: true, message: `HTML report saved: ${target.fsPath}` });
+        } catch (err) {
+          this.view?.webview.postMessage({ type: 'exportResult', ok: false, error: `Could not save the HTML report: ${err instanceof Error ? err.message : String(err)}` });
+        }
+        break;
+      }
+      case 'exportEnvironments': {
+        const exported = exportEnvironmentsJson(this.state.environments);
+        const note = exported.excludedSecrets.length
+          ? `Exported ${this.state.environments.length} environment(s). Excluded ${exported.excludedSecrets.length} secret-looking variable(s) (${exported.excludedSecrets.join(', ')}) — their values were not included.`
+          : `Exported ${this.state.environments.length} environment(s). No secret-looking variables were found.`;
+        this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exported.json, copy: true, message: note });
+        break;
+      }
+      case 'importEnvironments': {
+        try {
+          const imported = parseImportedEnvironments(String(msg.text || ''));
+          const existingNames = new Set(this.state.environments.map((e) => e.name.toLowerCase()));
+          for (const env of imported.environments) {
+            if (existingNames.has(env.name.toLowerCase())) { env.name = `${env.name} (imported)`; }
+            existingNames.add(env.name.toLowerCase());
+            this.state.environments.push(env);
+          }
+          await this.save();
+          const dropped = imported.droppedSecrets.length
+            ? ` Dropped ${imported.droppedSecrets.length} secret-looking variable(s) (${imported.droppedSecrets.join(', ')}) — add real secrets in the request Auth field, where they stay in your OS keychain.`
+            : '';
+          this.view?.webview.postMessage({ type: 'importResult', ok: true, message: `Imported ${imported.environments.length} environment(s): ${imported.environments.map((e) => e.name).join(', ')}.${dropped}` });
+          this.postState();
+        } catch (err) {
+          this.view?.webview.postMessage({ type: 'importResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
         break;
       }
       case 'exportCollectionOpenApi': {

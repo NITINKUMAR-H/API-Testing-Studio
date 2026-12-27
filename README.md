@@ -6,8 +6,8 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.5-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
-[![Downloads](https://img.shields.io/badge/Downloads-1398-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.6-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Downloads](https://img.shields.io/badge/Downloads-2304%2B-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
 [⬇️ Install](#-install-in-vs-code-or-antigravity) •
@@ -24,8 +24,8 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.5 |
-| **Downloads** | 1398 on Open VSX (18 Nov 2026) |
+| **Version** | 0.3.6 |
+| **Downloads** | 2,304+ on Open VSX (27 Dec 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
 | **Formerly** | API Testing Studio — same extension, new name; existing installs update normally |
@@ -38,14 +38,21 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.5.vsix / apidiya-antigravity-0.3.5.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.6.vsix / apidiya-antigravity-0.3.6.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### Latest: scheduled test runs, OAuth2 login, AI test data, multipart uploads (v0.3.5)
+### Latest: HTML run reports, environment import/export, response-time SLA (v0.3.6)
+
+- **Shareable HTML collection-run report:** every recent test run gets an **Export HTML report** button that saves one self-contained `.html` file through the editor's save dialog — pass/fail per request, HTTP status, response time for every request, assertion results, breaking-change counts, and summary cards (requests, assertions passed/failed, average and slowest response, SLA breaches). Inline CSS only: no scripts, no external resources, so the file opens anywhere and is safe to attach to a submission or send to a teammate. It contains no secrets — auth values and secret-named headers are never included, same as the Markdown report (which now also lists each request's response time and SLA verdict).
+- **Environment import/export, secrets excluded:** **Export environments (no secrets)** in Import / Export copies all environments as JSON — variable names and non-secret values only. Any variable whose name looks like a secret (`token`, `password`, `api_key`, `auth`, `credential`, …) is left out, and the export says which names were excluded so the person importing knows what to fill in locally. **Import environments from pasted JSON** accepts an ApiDiya environment export or a Postman environment file; secret-looking variables (and Postman rows typed `secret`) are dropped on import too, never stored. Real secrets stay where they belong: the request Auth field, in your OS keychain, local only — they are never part of an environment file.
+- **Response-time SLA assertion:** set a per-request **Response-time SLA (ms)** in the Assertions section and save the request. Every test run — single, suite, data-driven, monitor and regression re-check — then fails that request when the response takes longer than your limit, with a plain "SLA breached: 900ms is over the 500ms limit" line in the results and both reports. Leave it empty for no SLA. (The existing "Response time under" assertion still works as before; the SLA is the always-on limit for the request.)
+- **Honest limits:** the HTML report shows the run as recorded — response times appear for runs recorded from v0.3.6 onward. Environment export judges secrets by variable name, so a secret hiding under an innocent name (e.g. `config2`) would still be exported — keep real secrets in the Auth field. An SLA is one limit per request, checked against the measured response time of that single run; it is not a percentile or a load test.
+
+### Scheduled test runs, OAuth2 login, AI test data, multipart uploads (v0.3.5)
 
 - **Scheduled test runs (monitors):** the **Monitors** section re-runs a saved test suite on a timer while the editor is open — every 15 minutes, every hour, every 6 hours, or daily. Create one from any saved suite, then the list shows the last status (green pass / red fail + when it last ran), with **Run now**, **Enable / Disable** and **Delete** on each monitor. Each monitor run is recorded as a test run, exactly like a manual suite run. 10 monitors at most. A monitor whose suite was deleted shows as broken ("its suite was deleted") instead of failing silently. No popups or notification spam — the status lives in the sidebar only.
 - **OAuth2 login (authorization code + PKCE):** pick **OAuth2 (authorization code + PKCE)** in the Auth dropdown and fill in the authorization URL, token URL, client ID and scopes (space-separated); the client secret is optional. **Sign in with OAuth2** opens the provider in your system browser with a PKCE S256 code challenge and a random state; a localhost listener on 127.0.0.1 catches the redirect, verifies the state, exchanges the code for tokens and stops right after. The sidebar shows the token status (signed in / expires in), and **Sign out** clears the tokens. Sending a request with OAuth2 auth attaches the access token as a Bearer token, refreshing it first when it is expired and a refresh token exists; if the refresh fails, the request fails with a plain message saying to sign in again. The client secret, access token and refresh token live **only in your OS keychain** — never in saved requests, history or MCP results.
@@ -156,7 +163,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.5.vsix / apidiya-antigravity-0.3.5.vsix`.
+The packaged file is `apidiya-vscode-0.3.6.vsix / apidiya-antigravity-0.3.6.vsix`.
 
 ---
 

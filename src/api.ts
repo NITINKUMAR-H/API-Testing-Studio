@@ -43,6 +43,10 @@ export interface ApiRequest {
   // the host never reads a path that was pasted.
   bodyMode?: 'raw' | 'multipart';
   multipartParts?: MultipartPart[];
+  // v0.3.6: response-time SLA in milliseconds. When set, every test run
+  // (single, suite, data-driven, monitor, regression) fails this request
+  // if the response takes longer than the limit. Empty/0 = no SLA.
+  slaMs?: number;
 }
 
 /** One part of a multipart/form-data body: a text field, or a file. */
@@ -284,6 +288,9 @@ export interface RequestTestResult {
   passed: number; failed: number; details: AssertionResult[];
   /** v0.3.2: breaking-change detection result, when the request has a saved JSON Schema. */
   breakingChanges?: BreakingChangeResult;
+  /** v0.3.6: measured response time and the SLA limit it was judged against, when set. */
+  timeMs?: number;
+  slaMs?: number;
 }
 
 export interface MockEndpoint {
@@ -363,6 +370,31 @@ export function evaluateAssertion(result: HttpResult, assertion: Assertion): Ass
 
 export function evaluateAssertions(result: HttpResult, assertions: Assertion[]): AssertionResult[] {
   return assertions.map((a) => evaluateAssertion(result, a));
+}
+
+/**
+ * v0.3.6: response-time SLA assertion. Returns null when no positive
+ * limit is set. A response at or over the limit fails the test, exactly
+ * like a failed assertion, so suite/monitor pass-fail counts include it.
+ */
+export function evaluateSlaAssertion(result: HttpResult, slaMs: number | undefined): AssertionResult | null {
+  const limit = Number(slaMs);
+  if (!Number.isFinite(limit) || limit <= 0) { return null; }
+  const passed = result.timeMs < limit;
+  return {
+    assertion: { id: 'sla', kind: 'timeUnder', expected: String(limit) },
+    passed,
+    message: passed
+      ? `SLA met: ${result.timeMs}ms is under the ${limit}ms limit`
+      : `SLA breached: ${result.timeMs}ms is over the ${limit}ms limit`,
+  };
+}
+
+/** Normalise an SLA value coming from the webview or an import. */
+export function sanitiseSlaMs(value: unknown): number | undefined {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) { return undefined; }
+  return Math.min(Math.round(n), 600000);
 }
 
 // --- v0.3.3: smart assertions ------------------------------------------------
@@ -572,6 +604,7 @@ export function parseImportedCollections(text: string): ApiCollection[] {
           body: String(r.body || ''), collectionId: id,
           assertions: Array.isArray(r.assertions) ? (r.assertions as Assertion[]) : undefined,
           jsonSchema: typeof r.jsonSchema === 'string' && r.jsonSchema.trim() ? r.jsonSchema : undefined,
+          slaMs: sanitiseSlaMs(r.slaMs),
         });
       }
       collections.push({ id, name: String(raw.name || 'Imported Collection'), requests });
@@ -1282,6 +1315,8 @@ export interface RegressionTest {
   kind?: 'rest' | 'graphql';
   graphqlQuery?: string;
   graphqlVariables?: string;
+  /** v0.3.6: response-time SLA of the original request, re-checked on re-run. */
+  slaMs?: number;
   /** Id of the original saved request, when the snapshot came from one. Used only to re-read its keychain secret at run time. */
   originalRequestId?: string;
   failedAt: string;
@@ -1337,6 +1372,7 @@ export function buildRegressionEntry(
     summary: summariseTestFailure(result, error, details),
     bodyMode: request.bodyMode,
     multipartParts: request.multipartParts ? request.multipartParts.map((p) => ({ ...p })) : undefined,
+    slaMs: sanitiseSlaMs(request.slaMs),
     oauth2ExpiresAt: request.oauth2ExpiresAt,
   };
 }
@@ -1353,6 +1389,8 @@ export function evaluateRegressionSnapshot(snapshot: RegressionTest, result: Htt
   const details = evaluateAssertions(result, snapshot.assertions || []);
   const schemaDetail = evaluateJsonSchemaAssertion(result, snapshot.jsonSchema);
   if (schemaDetail) { details.push(schemaDetail); }
+  const slaDetail = evaluateSlaAssertion(result, snapshot.slaMs);
+  if (slaDetail) { details.push(slaDetail); }
   const passed = details.filter((d) => d.passed).length;
   // A snapshot with no assertions is fixed only when the request itself
   // now succeeds — [].every() is true on its own, so a 500 with no
@@ -1399,6 +1437,12 @@ export function exportTestReportMarkdown(run: TestRun): string {
   for (const r of run.results) {
     const status = r.error ? `error: ${r.error}` : `HTTP ${r.status ?? '?'}`;
     lines.push(`## ${r.requestName} — ${r.passed} passed, ${r.failed} failed (${status})`);
+    if (typeof r.timeMs === 'number') {
+      const sla = typeof r.slaMs === 'number' && r.slaMs > 0
+        ? (r.timeMs < r.slaMs ? ` · SLA ${r.slaMs}ms met` : ` · SLA ${r.slaMs}ms BREACHED`)
+        : '';
+      lines.push(`- Response time: ${r.timeMs}ms${sla}`);
+    }
     for (const d of r.details) { lines.push(reportAssertionLine(d)); }
     if (r.breakingChanges) {
       lines.push(`- Breaking changes: ${r.breakingChanges.breaking.length} breaking, ${r.breakingChanges.nonBreaking.length} non-breaking`);
@@ -1409,6 +1453,186 @@ export function exportTestReportMarkdown(run: TestRun): string {
     lines.push('');
   }
   return lines.join('\n');
+}
+
+// --- v0.3.6: shareable HTML collection-run report -------------------------
+// One self-contained .html file: inline CSS, no scripts, no external
+// resources, so it can be attached to a submission or sent to a teammate
+// and opened anywhere. Everything from the run is HTML-escaped, and the
+// report contains no secrets — assertion lines reuse the same redacted
+// wording as the Markdown report (header/json values are never printed).
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/** Render a recorded test run as a standalone HTML report. Never includes secrets. */
+export function exportTestReportHtml(run: TestRun): string {
+  const totalRequests = run.results.length;
+  const failedRequests = run.results.filter((r) => r.failed > 0 || r.error).length;
+  const times = run.results.map((r) => r.timeMs).filter((n): n is number => typeof n === 'number');
+  const avgMs = times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null;
+  const slowestMs = times.length ? Math.max(...times) : null;
+  const slaBreaches = run.results.filter((r) => typeof r.slaMs === 'number' && r.slaMs > 0 && typeof r.timeMs === 'number' && r.timeMs >= r.slaMs).length;
+  const verdict = run.failed === 0 && failedRequests === 0 ? 'PASS' : 'FAIL';
+  const rows = run.results.map((r) => {
+    const ok = !r.error && r.failed === 0;
+    const status = r.error ? `error: ${r.error}` : `HTTP ${r.status ?? '?'}`;
+    const time = typeof r.timeMs === 'number' ? `${r.timeMs} ms` : '—';
+    const sla = typeof r.slaMs === 'number' && r.slaMs > 0
+      ? (typeof r.timeMs === 'number' && r.timeMs >= r.slaMs
+        ? `<span class="bad">SLA ${r.slaMs} ms breached</span>`
+        : `<span class="ok">SLA ${r.slaMs} ms met</span>`)
+      : '—';
+    const details = r.details.map((d) => {
+      const line = reportAssertionLine(d).replace(/^- /, '');
+      return `<li class="${d.passed ? 'ok' : 'bad'}">${escapeHtml(line)}</li>`;
+    }).join('');
+    const breaking = r.breakingChanges
+      ? `<div>Breaking changes: ${r.breakingChanges.breaking.length} breaking, ${r.breakingChanges.nonBreaking.length} non-breaking</div>`
+        + r.breakingChanges.breaking.map((c) => `<div class="bad">[breaking] ${escapeHtml(c.path)}: ${escapeHtml(c.message)}</div>`).join('')
+      : '';
+    return `<tr class="${ok ? '' : 'rowfail'}"><td><strong>${escapeHtml(r.requestName)}</strong>${details ? `<ul>${details}</ul>` : ''}${breaking}</td>`
+      + `<td>${escapeHtml(status)}</td><td>${time}</td><td>${sla}</td>`
+      + `<td>${r.passed} passed<br>${r.failed} failed</td>`
+      + `<td class="${ok ? 'ok' : 'bad'}"><strong>${ok ? 'PASS' : 'FAIL'}</strong></td></tr>`;
+  }).join('\n');
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ApiDiya test report — ${escapeHtml(run.suiteName)}</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:24px;color:#1c2430;background:#f7f8fa}
+h1{font-size:20px;margin:0 0 4px}.sub{color:#5a6577;margin:0 0 16px}
+.cards{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.card{background:#fff;border:1px solid #dde2ea;border-radius:10px;padding:12px 16px;min-width:120px}
+.card b{display:block;font-size:22px}.card span{color:#5a6577;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #dde2ea;border-radius:10px;overflow:hidden}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #e7ebf1;vertical-align:top;font-size:14px}
+th{background:#eef1f6}.rowfail{background:#fff5f5}
+.ok{color:#137333}.bad{color:#b3261e}ul{margin:6px 0 0;padding-left:18px}
+footer{color:#5a6577;font-size:12px;margin-top:16px}
+</style></head><body>
+<h1>ApiDiya test report — ${escapeHtml(run.suiteName)}</h1>
+<p class="sub">Run: ${escapeHtml(run.executedAt)} · Overall: <strong class="${verdict === 'PASS' ? 'ok' : 'bad'}">${verdict}</strong></p>
+<div class="cards">
+<div class="card"><b>${totalRequests}</b><span>Requests</span></div>
+<div class="card"><b>${run.passed}</b><span>Assertions passed</span></div>
+<div class="card"><b>${run.failed}</b><span>Assertions failed</span></div>
+<div class="card"><b>${avgMs === null ? '—' : `${avgMs} ms`}</b><span>Average response</span></div>
+<div class="card"><b>${slowestMs === null ? '—' : `${slowestMs} ms`}</b><span>Slowest response</span></div>
+<div class="card"><b>${slaBreaches}</b><span>SLA breaches</span></div>
+</div>
+${totalRequests === 0 ? '<p>No requests in this run.</p>' : `<table><thead><tr><th>Request</th><th>Status</th><th>Response time</th><th>SLA</th><th>Assertions</th><th>Result</th></tr></thead><tbody>\n${rows}\n</tbody></table>`}
+<footer>Generated by ApiDiya. This report contains no secrets: auth values and secret-named headers are never included.</footer>
+</body></html>`;
+}
+
+// --- v0.3.6: environment import/export, secrets excluded ------------------
+// Environments are plain variables in local editor storage; real secrets
+// belong in the Auth field, which lives in the OS keychain and is never
+// part of an environment. Even so, a variable whose NAME looks like a
+// secret (token, password, api_key, ...) is excluded from every export
+// and dropped on every import, so a shared environment file can never
+// carry a secret value by accident. Only the excluded names are listed,
+// so the person importing knows what to fill in locally.
+
+const SECRET_NAME_RE = /(pass(word|wd)?|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|client[_-]?secret|access[_-]?key|session|cookie|bearer|otp|pin\b)/i;
+
+export function isSecretVariableName(name: string): boolean {
+  return SECRET_NAME_RE.test(name);
+}
+
+export interface EnvironmentExport {
+  json: string;
+  /** Names of variables left out because they look like secrets. */
+  excludedSecrets: string[];
+}
+
+/** Export environments as JSON with every secret-looking variable removed. */
+export function exportEnvironmentsJson(environments: Environment[]): EnvironmentExport {
+  const excludedSecrets: string[] = [];
+  const exported = environments.map((env) => {
+    const variables: Record<string, string> = {};
+    const secretsExcluded: string[] = [];
+    for (const [key, value] of Object.entries(env.variables || {})) {
+      if (isSecretVariableName(key)) { secretsExcluded.push(key); excludedSecrets.push(key); }
+      else { variables[key] = value; }
+    }
+    return { name: env.name, variables, secretsExcluded };
+  });
+  const doc = {
+    apidiyaEnvironments: 1,
+    exportedAt: new Date().toISOString(),
+    note: 'Secret-looking variables are excluded on purpose. Fill them in locally after importing; real secrets belong in the request Auth field (OS keychain), not in environment variables.',
+    environments: exported,
+  };
+  return { json: JSON.stringify(doc, null, 2), excludedSecrets };
+}
+
+export interface EnvironmentImport {
+  environments: Environment[];
+  /** Names dropped on import because they look like secrets. */
+  droppedSecrets: string[];
+}
+
+const MAX_IMPORTED_ENVIRONMENTS = 20;
+const MAX_IMPORTED_VARIABLES = 200;
+
+/**
+ * Parse an environment file: ApiDiya export, a plain {environments:[...]}
+ * or {name, variables} document, or a Postman environment
+ * ({name, values:[{key,value,enabled,type}]}). Secret-looking variables
+ * are dropped, never imported. Throws with a plain message on bad input.
+ */
+export function parseImportedEnvironments(text: string): EnvironmentImport {
+  let json: unknown;
+  try { json = JSON.parse(text); } catch { throw new Error('That text is not valid JSON. Paste a full environment JSON document.'); }
+  if (!json || typeof json !== 'object') { throw new Error('Expected a JSON object at the top level.'); }
+  const obj = json as Record<string, unknown>;
+  let rawList: Array<Record<string, unknown>> = [];
+  if (Array.isArray(obj.environments)) {
+    rawList = obj.environments as Array<Record<string, unknown>>;
+  } else if (obj.variables && typeof obj.variables === 'object' || Array.isArray(obj.values)) {
+    rawList = [obj];
+  } else {
+    throw new Error('No environments found. Export environments from ApiDiya, or paste a Postman environment JSON.');
+  }
+  const droppedSecrets: string[] = [];
+  const environments: Environment[] = [];
+  for (const raw of rawList.slice(0, MAX_IMPORTED_ENVIRONMENTS)) {
+    if (!raw || typeof raw !== 'object') { continue; }
+    const variables: Record<string, string> = {};
+    const put = (key: unknown, value: unknown): void => {
+      const name = String(key || '').trim();
+      if (!name || name.length > 100 || Object.keys(variables).length >= MAX_IMPORTED_VARIABLES) { return; }
+      if (isSecretVariableName(name)) { droppedSecrets.push(name); return; }
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        variables[name] = String(value).slice(0, 10000);
+      }
+    };
+    if (raw.variables && typeof raw.variables === 'object' && !Array.isArray(raw.variables)) {
+      for (const [k, v] of Object.entries(raw.variables as Record<string, unknown>)) { put(k, v); }
+    }
+    if (Array.isArray(raw.values)) {
+      // Postman environment: skip disabled rows and rows typed "secret".
+      for (const row of raw.values as Array<Record<string, unknown>>) {
+        if (!row || typeof row !== 'object') { continue; }
+        if (row.enabled === false) { continue; }
+        if (String(row.type || '').toLowerCase() === 'secret') {
+          const name = String(row.key || '').trim();
+          if (name) { droppedSecrets.push(name); }
+          continue;
+        }
+        put(row.key, row.value);
+      }
+    }
+    const name = String(raw.name || 'Imported Environment').trim().slice(0, 100) || 'Imported Environment';
+    environments.push({ id: newId('env'), name, variables });
+  }
+  if (environments.length === 0) { throw new Error('No environments found in that JSON.'); }
+  return { environments, droppedSecrets };
 }
 
 // --- OpenAPI export --------------------------------------------------------

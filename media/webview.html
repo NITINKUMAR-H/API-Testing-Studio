@@ -19,8 +19,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </style>
 </head>
 <body>
-<h2>ApiDiya <span class="small">v0.3.5</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<h2>ApiDiya <span class="small">v0.3.6</span></h2>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.6: shareable HTML collection-run reports (pass/fail, response times, SLA breaches) saved as one file, environment import/export with secret-looking variables always excluded, and a per-request response-time SLA that fails the test when a response crosses your limit. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -132,6 +132,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <input id="asPath" placeholder="JSON path, e.g. user.name (for JSON kinds)">
 </div>
 <div class="row"><input id="asHeader" placeholder="Header name (for header kinds)"><input id="asExpected" placeholder="Expected value"></div>
+<label class="small">Response-time SLA for this request (ms, optional — the test fails if a response is slower than this; save the request to keep it)</label>
+<input id="slaMs" type="number" min="1" placeholder="e.g. 500">
 <button id="addAs">Add assertion</button><button id="runTest">Run test</button><button id="genAs" class="secondary">Generate from last response</button>
 <div id="genAsReport" class="small"></div>
 <div id="assertions"></div>
@@ -186,6 +188,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 
 <h3>Import / Export</h3>
 <p class="small">Export is ApiDiya JSON. Import accepts ApiDiya JSON, a Postman v2.1 collection, or an OpenAPI 3 JSON document.</p>
+<p class="small">Environments: export shares variable names and non-secret values only — any variable that looks like a secret (token, password, api_key…) is excluded, and importing drops such variables too. Real secrets belong in the request Auth field, where they stay in your OS keychain and are never exported.</p>
+<div class="row"><button id="exportEnvBtn" class="secondary">Export environments (no secrets)</button><button id="importEnvBtn" class="secondary">Import environments from pasted JSON</button></div>
 <div class="row"><select id="exportCol"></select><button id="exportBtn" class="secondary">Export collection</button></div>
 <div class="row"><select id="openApiCol"></select><button id="exportOpenApiBtn" class="secondary">Export collection as OpenAPI</button></div>
 <textarea id="exportText" placeholder="Exported JSON appears here. Copy it, or paste JSON below and import it." style="min-height:100px"></textarea>
@@ -266,7 +270,8 @@ function currentRequest(){
     oauth2TokenUrl: $('oauth2TokenUrl').value || undefined,
     oauth2ClientId: $('oauth2ClientId').value || undefined,
     oauth2Scopes: $('oauth2Scopes').value || undefined,
-    oauth2ClientSecret: $('oauth2ClientSecret').value || undefined };
+    oauth2ClientSecret: $('oauth2ClientSecret').value || undefined,
+    slaMs: Number($('slaMs').value) > 0 ? Number($('slaMs').value) : undefined };
 }
 // v0.3.4: GraphQL requests show the Query + Variables boxes instead of
 // the REST body box, and always POST. The host enforces POST too, so a
@@ -383,7 +388,8 @@ function render(){
     '<button class="secondary" onclick="delSuite(\'' + s.id + '\')">Delete</button></div>').join('') || '<p class="small">No suites yet.</p>';
   $('testRuns').innerHTML = (state.testRuns || []).map(t =>
     '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed · ' + esc(t.executedAt) +
-    ' <button class="secondary" onclick="exportReport(\'' + t.id + '\')">Export report</button></div>').join('') || '<p class="small">No test runs yet.</p>';
+    ' <button class="secondary" onclick="exportReport(\'' + t.id + '\')">Export report</button>' +
+    ' <button class="secondary" onclick="exportReportHtml(\'' + t.id + '\')">Export HTML report</button></div>').join('') || '<p class="small">No test runs yet.</p>';
   // v0.3.5: monitors — list with last status, enable/disable, run now,
   // delete. A monitor whose suite was deleted shows as broken, never
   // as a silent pass or fail.
@@ -446,6 +452,7 @@ window.loadReq = (colId, reqId) => {
   currentTestData = null; $('testDataBox').style.display = 'none';
   setAuthBox(); setBodyMode();
   currentAssertions = r.assertions ? r.assertions.slice() : [];
+  $('slaMs').value = r.slaMs || '';
   $('jsonSchema').value = r.jsonSchema || '';
   $('breakingResult').innerHTML = '';
   $('diffResult').innerHTML = '';
@@ -485,6 +492,7 @@ window.runRegression = (id) => {
 };
 window.delRegression = (id) => vscode.postMessage({ type: 'deleteRegressionTest', id });
 window.exportReport = (id) => vscode.postMessage({ type: 'exportTestReport', runId: id });
+window.exportReportHtml = (id) => vscode.postMessage({ type: 'exportTestReportHtml', runId: id });
 // v0.3.3: fill one regression run's verdict slot (called on the message
 // and again on re-render, so the verdict survives a state post).
 function fillRegressionResult(m){
@@ -534,6 +542,8 @@ $('saveSuite').onclick = () => {
 $('exportBtn').onclick = () => vscode.postMessage({ type: 'exportCollection', id: $('exportCol').value });
 $('exportOpenApiBtn').onclick = () => vscode.postMessage({ type: 'exportCollectionOpenApi', id: $('openApiCol').value });
 $('importBtn').onclick = () => vscode.postMessage({ type: 'importCollection', text: $('exportText').value });
+$('exportEnvBtn').onclick = () => vscode.postMessage({ type: 'exportEnvironments' });
+$('importEnvBtn').onclick = () => vscode.postMessage({ type: 'importEnvironments', text: $('exportText').value });
 $('addMock').onclick = () => vscode.postMessage({ type: 'addMock', mock: { method: $('mockMethod').value, path: $('mockPath').value, status: $('mockStatusCode').value, body: $('mockBody').value } });
 $('startMock').onclick = () => vscode.postMessage({ type: 'startMock', port: $('mockPort').value });
 $('stopMock').onclick = () => vscode.postMessage({ type: 'stopMock' });
@@ -690,12 +700,13 @@ window.addEventListener('message', (e) => {
   }
   if (m.type === 'exportResult') {
     if (m.error) { $('importResult').textContent = m.error; }
-    else {
-      $('exportText').value = m.json; $('importResult').textContent = 'Exported. Copy the JSON above.';
-      if (m.copy) { navigator.clipboard.writeText(m.json || ''); $('importResult').textContent = 'Exported and copied to the clipboard.'; }
+    else if (m.json) {
+      $('exportText').value = m.json; $('importResult').textContent = m.message || 'Exported. Copy the JSON above.';
+      if (m.copy) { navigator.clipboard.writeText(m.json || ''); if (!m.message) { $('importResult').textContent = 'Exported and copied to the clipboard.'; } }
     }
+    else { $('importResult').textContent = m.message || 'Done.'; }
   }
-  if (m.type === 'importResult') { $('importResult').textContent = m.ok ? ('Imported ' + m.count + ' collection(s): ' + m.names.join(', ')) : ('Import failed: ' + m.error); }
+  if (m.type === 'importResult') { $('importResult').textContent = m.ok ? (m.message || ('Imported ' + m.count + ' collection(s): ' + m.names.join(', '))) : ('Import failed: ' + m.error); }
   if (m.type === 'mockStatus') { $('mockStatus').textContent = m.error ? ('Mock server error: ' + m.error) : (m.running ? ('Mock server running on http://localhost:' + m.port) : 'Mock server stopped.'); }
   if (m.type === 'aiMockResult') {
     $('aiMockStatus').textContent = m.ok
