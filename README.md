@@ -7,7 +7,7 @@
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Version](https://img.shields.io/badge/Version-v0.3.6-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
-[![Downloads](https://img.shields.io/badge/Downloads-2304%2B-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
+[![Downloads](https://img.shields.io/badge/Downloads-2300%2B-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
 [⬇️ Install](#-install-in-vs-code-or-antigravity) •
@@ -25,7 +25,7 @@
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
 | **Version** | 0.3.6 |
-| **Downloads** | 2,304+ on Open VSX (27 Dec 2026) |
+| **Downloads** | 2,300+ on Open VSX (27 Dec 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
 | **Formerly** | API Testing Studio — same extension, new name; existing installs update normally |
@@ -45,12 +45,13 @@ To publish it later, use this same VSIX for both stores: the VS Code Marketplace
 
 ## ✨ What it does
 
-### Latest: HTML run reports, environment import/export, response-time SLA (v0.3.6)
+### What's new in v0.3.6: HTML run reports, environment import/export, suite response-time SLA
 
-- **Shareable HTML collection-run report:** every recent test run gets an **Export HTML report** button that saves one self-contained `.html` file through the editor's save dialog — pass/fail per request, HTTP status, response time for every request, assertion results, breaking-change counts, and summary cards (requests, assertions passed/failed, average and slowest response, SLA breaches). Inline CSS only: no scripts, no external resources, so the file opens anywhere and is safe to attach to a submission or send to a teammate. It contains no secrets — auth values and secret-named headers are never included, same as the Markdown report (which now also lists each request's response time and SLA verdict).
-- **Environment import/export, secrets excluded:** **Export environments (no secrets)** in Import / Export copies all environments as JSON — variable names and non-secret values only. Any variable whose name looks like a secret (`token`, `password`, `api_key`, `auth`, `credential`, …) is left out, and the export says which names were excluded so the person importing knows what to fill in locally. **Import environments from pasted JSON** accepts an ApiDiya environment export or a Postman environment file; secret-looking variables (and Postman rows typed `secret`) are dropped on import too, never stored. Real secrets stay where they belong: the request Auth field, in your OS keychain, local only — they are never part of an environment file.
-- **Response-time SLA assertion:** set a per-request **Response-time SLA (ms)** in the Assertions section and save the request. Every test run — single, suite, data-driven, monitor and regression re-check — then fails that request when the response takes longer than your limit, with a plain "SLA breached: 900ms is over the 500ms limit" line in the results and both reports. Leave it empty for no SLA. (The existing "Response time under" assertion still works as before; the SLA is the always-on limit for the request.)
-- **Honest limits:** the HTML report shows the run as recorded — response times appear for runs recorded from v0.3.6 onward. Environment export judges secrets by variable name, so a secret hiding under an innocent name (e.g. `config2`) would still be exported — keep real secrets in the Auth field. An SLA is one limit per request, checked against the measured response time of that single run; it is not a percentile or a load test.
+- **Shareable HTML collection-run report:** every recent test run gets an **Export HTML report** button next to the Markdown **Export report** — it saves one self-contained `.html` file through the editor's save dialog: run name and date, pass/fail summary, per-request method/URL, HTTP status, response time, assertion results, breaking-change counts, and summary cards (requests, assertions passed/failed, average and slowest response, SLA violations highlighted). Inline CSS only: no scripts, no external resources, so the file opens anywhere and is safe to attach to a submission or send to a teammate. All request-derived text is HTML-escaped, and it contains no secrets — auth values and secret-named headers are never included, same as the Markdown report (which now also lists response times, method/URL and SLA violations).
+- **Environment import/export, secrets excluded:** in the **Environment** section, **Export environments (secrets redacted)** copies all environments as JSON (`type: apidiya-environments`). Any variable whose key looks like a secret (`token`, `secret`, `password`, `api_key`, `auth`, `credential`, …) is exported with an empty value and its key listed in `redactedKeys`. **Import environments** merges a pasted export by name — same name updates that environment in place (keeping it active if it was), a new name is added — and the summary names the redacted keys whose values must be re-entered locally. Secret-looking values inside an imported file are never stored. Real secrets stay where they belong: the request Auth field, in your OS keychain, local only.
+- **Suite response-time SLA:** when creating a suite, set an optional **SLA (ms)**. In every suite run — normal, data-driven and monitor runs — a request that completes slower than the limit counts as a failed result with a plain "SLA exceeded: 812 ms > 500 ms limit" message, and the run summary counts SLA violations (shown in the sidebar and both reports). Exactly equal to the limit passes. A request that errors keeps its normal failure and is not double-counted. The limit shows next to the suite in the suite list. (A per-request SLA in the Assertions section also works as a fallback when the suite has none, and the existing "Response time under" assertion is unchanged.)
+- **MCP — 18 tools:** one new tool, `apidiya_export_report_html` (a run id, or the latest run when omitted; returns the self-contained HTML report as text). Tool results never include secrets.
+- **Honest limits:** the HTML report is a static snapshot of one recorded run — response times and method/URL appear for runs recorded from v0.3.6 onward. Environment export redacts secret-looking values by key name, so they must be re-entered after import, and a secret hiding under an innocent name (e.g. `config2`) would still be exported — keep real secrets in the Auth field. The SLA applies to suite runs and a request must complete to be measured; it is one limit checked against each measured response time, not a percentile or a load test.
 
 ### Scheduled test runs, OAuth2 login, AI test data, multipart uploads (v0.3.5)
 

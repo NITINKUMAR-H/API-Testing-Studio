@@ -20,7 +20,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </head>
 <body>
 <h2>ApiDiya <span class="small">v0.3.6</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.6: shareable HTML collection-run reports (pass/fail, response times, SLA breaches) saved as one file, environment import/export with secret-looking variables always excluded, and a per-request response-time SLA that fails the test when a response crosses your limit. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.6: shareable HTML collection-run reports (pass/fail, response times, SLA breaches) saved as one file, environment import/export with secret-looking variables always redacted, and a suite response-time SLA that fails any request slower than your limit. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -29,6 +29,10 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <label class="small">Variables for this environment (one per line, key=value):</label>
 <textarea id="envVars"></textarea>
 <button id="saveEnv">Save environment variables</button>
+<p class="small">Share environments: export copies all environments as JSON with secret-looking variables (token, password, api_key…) redacted to empty and listed in redactedKeys. Import merges by name — same name updates in place, new name is added — and tells you which redacted values to re-enter. Real secrets belong in the request Auth field, in your OS keychain, and are never exported.</p>
+<textarea id="envShareText" placeholder="Exported environments JSON appears here. Copy it, or paste an environments export here and import it." style="min-height:70px"></textarea>
+<div class="row"><button id="exportEnvBtn" class="secondary">Export environments (secrets redacted)</button><button id="importEnvBtn" class="secondary">Import environments</button></div>
+<div id="envShareResult" class="small"></div>
 
 <h3>Captured variables</h3>
 <p class="small">Values captured from responses — usable as {{name}} in any later request. A captured value wins over an environment value with the same name. Values are stored in your operating system's keychain, never in saved requests or history, and only the first 4 characters are shown here.</p>
@@ -164,6 +168,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <h3>Test suites</h3>
 <p class="small">Tick requests, name the suite, save it, then run it. A suite run uses each saved request as stored.</p>
 <input id="suiteName" placeholder="Suite name">
+<label class="small">SLA (ms, optional — any request in the suite slower than this fails the run; exactly equal passes)</label>
+<input id="suiteSlaMs" type="number" min="1" placeholder="e.g. 500">
 <div id="suiteBuilder"></div>
 <button id="saveSuite">Save suite</button>
 <div id="suites"></div>
@@ -188,8 +194,6 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 
 <h3>Import / Export</h3>
 <p class="small">Export is ApiDiya JSON. Import accepts ApiDiya JSON, a Postman v2.1 collection, or an OpenAPI 3 JSON document.</p>
-<p class="small">Environments: export shares variable names and non-secret values only — any variable that looks like a secret (token, password, api_key…) is excluded, and importing drops such variables too. Real secrets belong in the request Auth field, where they stay in your OS keychain and are never exported.</p>
-<div class="row"><button id="exportEnvBtn" class="secondary">Export environments (no secrets)</button><button id="importEnvBtn" class="secondary">Import environments from pasted JSON</button></div>
 <div class="row"><select id="exportCol"></select><button id="exportBtn" class="secondary">Export collection</button></div>
 <div class="row"><select id="openApiCol"></select><button id="exportOpenApiBtn" class="secondary">Export collection as OpenAPI</button></div>
 <textarea id="exportText" placeholder="Exported JSON appears here. Copy it, or paste JSON below and import it." style="min-height:100px"></textarea>
@@ -383,11 +387,11 @@ function render(){
     c.requests.map(r => '<div class="item"><label><input type="checkbox" class="suiteReq" value="' + r.id + '" style="width:auto"> ' + esc(r.method) + ' ' + esc(r.name) + '</label></div>').join('')
   ).join('');
   $('suites').innerHTML = (state.suites || []).map(s =>
-    '<div class="item">' + esc(s.name) + ' (' + s.requestIds.length + ' requests) ' +
+    '<div class="item">' + esc(s.name) + ' (' + s.requestIds.length + ' requests)' + (s.slaMs ? ' · SLA ' + s.slaMs + ' ms' : '') + ' ' +
     '<button onclick="runSuite(\'' + s.id + '\')">Run suite</button> ' +
     '<button class="secondary" onclick="delSuite(\'' + s.id + '\')">Delete</button></div>').join('') || '<p class="small">No suites yet.</p>';
   $('testRuns').innerHTML = (state.testRuns || []).map(t =>
-    '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed · ' + esc(t.executedAt) +
+    '<div class="item">' + esc(t.suiteName) + ' — ' + t.passed + ' passed, ' + t.failed + ' failed' + (t.slaViolations ? ' · <span class="bad"><b>' + t.slaViolations + ' SLA violation(s)</b></span>' : '') + ' · ' + esc(t.executedAt) +
     ' <button class="secondary" onclick="exportReport(\'' + t.id + '\')">Export report</button>' +
     ' <button class="secondary" onclick="exportReportHtml(\'' + t.id + '\')">Export HTML report</button></div>').join('') || '<p class="small">No test runs yet.</p>';
   // v0.3.5: monitors — list with last status, enable/disable, run now,
@@ -537,13 +541,13 @@ window.aiUseProposal = () => {
 window.aiDiscardProposal = () => { aiProposal = null; $('aiProposal').innerHTML = ''; };
 $('saveSuite').onclick = () => {
   const ids = Array.prototype.slice.call(document.querySelectorAll('.suiteReq:checked')).map(e => e.value);
-  if ($('suiteName').value.trim() && ids.length) vscode.postMessage({ type: 'createSuite', name: $('suiteName').value.trim(), requestIds: ids });
+  if ($('suiteName').value.trim() && ids.length) vscode.postMessage({ type: 'createSuite', name: $('suiteName').value.trim(), requestIds: ids, slaMs: Number($('suiteSlaMs').value) > 0 ? Number($('suiteSlaMs').value) : undefined });
 };
 $('exportBtn').onclick = () => vscode.postMessage({ type: 'exportCollection', id: $('exportCol').value });
 $('exportOpenApiBtn').onclick = () => vscode.postMessage({ type: 'exportCollectionOpenApi', id: $('openApiCol').value });
 $('importBtn').onclick = () => vscode.postMessage({ type: 'importCollection', text: $('exportText').value });
 $('exportEnvBtn').onclick = () => vscode.postMessage({ type: 'exportEnvironments' });
-$('importEnvBtn').onclick = () => vscode.postMessage({ type: 'importEnvironments', text: $('exportText').value });
+$('importEnvBtn').onclick = () => vscode.postMessage({ type: 'importEnvironments', text: $('envShareText').value });
 $('addMock').onclick = () => vscode.postMessage({ type: 'addMock', mock: { method: $('mockMethod').value, path: $('mockPath').value, status: $('mockStatusCode').value, body: $('mockBody').value } });
 $('startMock').onclick = () => vscode.postMessage({ type: 'startMock', port: $('mockPort').value });
 $('stopMock').onclick = () => vscode.postMessage({ type: 'stopMock' });
@@ -642,6 +646,7 @@ window.addEventListener('message', (e) => {
     suiteExplainSeq++;
     $('testResult').innerHTML = '<p><b>Suite ' + esc(m.suiteName) + ': ' + m.passed + ' passed, ' + m.failed + ' failed</b></p>' +
       (m.breakingRequests ? '<p class="bad"><b>⚠ ' + m.breakingRequests + ' request(s) with breaking changes</b></p>' : '') +
+      (m.slaViolations ? '<p class="bad"><b>⚠ ' + m.slaViolations + ' SLA violation(s)</b></p>' : '') +
       m.results.map(r => {
         const key = 's' + suiteExplainSeq + '-' + r.requestId;
         const failed = !!r.error || (r.failed || 0) > 0;
@@ -699,14 +704,19 @@ window.addEventListener('message', (e) => {
     }
   }
   if (m.type === 'exportResult') {
-    if (m.error) { $('importResult').textContent = m.error; }
+    const box = m.target === 'env' ? $('envShareText') : $('exportText');
+    const out = m.target === 'env' ? $('envShareResult') : $('importResult');
+    if (m.error) { out.textContent = m.error; }
     else if (m.json) {
-      $('exportText').value = m.json; $('importResult').textContent = m.message || 'Exported. Copy the JSON above.';
-      if (m.copy) { navigator.clipboard.writeText(m.json || ''); if (!m.message) { $('importResult').textContent = 'Exported and copied to the clipboard.'; } }
+      box.value = m.json; out.textContent = m.message || 'Exported. Copy the JSON above.';
+      if (m.copy) { navigator.clipboard.writeText(m.json || ''); if (!m.message) { out.textContent = 'Exported and copied to the clipboard.'; } }
     }
-    else { $('importResult').textContent = m.message || 'Done.'; }
+    else { out.textContent = m.message || 'Done.'; }
   }
-  if (m.type === 'importResult') { $('importResult').textContent = m.ok ? (m.message || ('Imported ' + m.count + ' collection(s): ' + m.names.join(', '))) : ('Import failed: ' + m.error); }
+  if (m.type === 'importResult') {
+    const out = m.target === 'env' ? $('envShareResult') : $('importResult');
+    out.textContent = m.ok ? (m.message || ('Imported ' + m.count + ' collection(s): ' + m.names.join(', '))) : ('Import failed: ' + m.error);
+  }
   if (m.type === 'mockStatus') { $('mockStatus').textContent = m.error ? ('Mock server error: ' + m.error) : (m.running ? ('Mock server running on http://localhost:' + m.port) : 'Mock server stopped.'); }
   if (m.type === 'aiMockResult') {
     $('aiMockStatus').textContent = m.ok

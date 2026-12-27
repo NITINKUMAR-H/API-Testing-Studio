@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.5.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.6.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -10,7 +10,8 @@
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
 // the 2 earlier extras (list requests, send one-off request), the v0.3.2
 // breaking-change check, the v0.3.3 report + OpenAPI exports, the v0.3.4
-// GraphQL send, and the v0.3.5 test-data generator: 17 in total.
+// GraphQL send, the v0.3.5 test-data generator, and the v0.3.6 HTML
+// report export: 18 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
@@ -40,10 +41,10 @@ export interface McpGeneratedTests {
   assertions: Assertion[]; note?: string;
 }
 
-export interface McpSuiteSummary { id: string; name: string; requestIds: string[]; }
+export interface McpSuiteSummary { id: string; name: string; requestIds: string[]; slaMs?: number; }
 
 export interface McpSuiteRun {
-  suiteName: string; passed: number; failed: number;
+  suiteName: string; passed: number; failed: number; slaViolations?: number;
   results: Array<{ requestName: string; status: number | null; passed: number; failed: number; error?: string }>;
 }
 
@@ -70,6 +71,7 @@ export interface McpContext {
   generateDocs(collectionId: string): { text: string } | { error: string };
   checkBreakingChanges(requestId: string): Promise<McpBreakingResult | { error: string }>;
   exportReport(runId?: string): { text: string } | { error: string };
+  exportReportHtml(runId?: string): { text: string } | { error: string };
   exportOpenApi(collectionId: string): { text: string } | { error: string };
   generateTestData(schemaText?: string, requestId?: string): Promise<{ text: string } | { error: string }>;
 }
@@ -166,6 +168,11 @@ const TOOLS = [
   {
     name: 'apidiya_export_report',
     description: 'Export a recorded test run as a Markdown report (totals, per-request pass/fail with assertion results, breaking-change counts). Pass a run id, or omit it for the latest run. No secrets are included.',
+    inputSchema: { type: 'object', properties: { runId: { type: 'string' } } },
+  },
+  {
+    name: 'apidiya_export_report_html',
+    description: 'Export a recorded test run as a shareable, self-contained HTML report (inline CSS, no scripts, no external resources): run name and date, pass/fail summary, per-request method/URL, status, response time, assertion results, and SLA violations highlighted. Pass a run id, or omit it for the latest run. No secrets are included, and all request-derived text is HTML-escaped.',
     inputSchema: { type: 'object', properties: { runId: { type: 'string' } } },
   },
   {
@@ -307,7 +314,7 @@ export async function handleMcpMessage(
           const r = await ctx.runSuite(String(args.suite || ''));
           if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
           const lines = [
-            `Suite "${r.suiteName}": ${r.passed} passed, ${r.failed} failed.`,
+            `Suite "${r.suiteName}": ${r.passed} passed, ${r.failed} failed.${r.slaViolations ? ` SLA violations: ${r.slaViolations}.` : ''}`,
             ...r.results.map((x) => `- ${x.requestName}: ${x.passed} passed, ${x.failed} failed${x.status !== null ? ` (HTTP ${x.status})` : ''}${x.error ? ` — error: ${x.error}` : ''}`),
           ];
           return respond(textResult(lines.join('\n')));
@@ -338,6 +345,11 @@ export async function handleMcpMessage(
         }
         if (name === 'apidiya_export_report') {
           const r = ctx.exportReport(args.runId !== undefined ? String(args.runId) : undefined);
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(r.text));
+        }
+        if (name === 'apidiya_export_report_html') {
+          const r = ctx.exportReportHtml(args.runId !== undefined ? String(args.runId) : undefined);
           if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
           return respond(textResult(r.text));
         }

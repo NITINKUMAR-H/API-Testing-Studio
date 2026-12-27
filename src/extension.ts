@@ -7,10 +7,10 @@ import {
   MockEndpoint, Monitor, MultipartInputPart, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
   buildGraphqlBody, buildHeaders, buildMultipartBody, buildOAuth2AuthorizeUrl, buildRegressionEntry, checkBreakingChangesAgainstSchema,
   countSchemaProperties, createPkceVerifier, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
-  evaluateRegressionSnapshot, exchangeOAuth2Code, evaluateSlaAssertion, exportCollectionOpenApi, exportEnvironmentsJson, exportTestReportHtml, exportTestReportMarkdown, extractJsonPathValue,
+  countSlaViolations, evaluateRegressionSnapshot, exchangeOAuth2Code, evaluateSlaAssertion, exportCollectionOpenApi, exportEnvironments, exportTestReportHtml, exportTestReportMarkdown, extractJsonPathValue, importEnvironments, slaViolationDetail,
   findBrokenMonitors, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
   inferSchemaFromValue, isMonitorDue, isOAuth2TokenExpired, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
-  parseHeaders, parseImportedCollections, parseImportedEnvironments, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
+  parseHeaders, parseImportedCollections, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
   refreshOAuth2Token, sanitiseSlaMs, seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
   validateResponseAgainstSchema, appendMonitor, appendResponseTimeEntry,
   GRAPHQL_INTROSPECTION_QUERY, MONITOR_INTERVALS,
@@ -625,20 +625,25 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // Schema, when set, is checked as an extra assertion on every run.
   // v0.3.2: the same schema also drives breaking-change detection, stored
   // on each per-request result and counted in the returned summary.
-  private async runSuiteInternal(suite: TestSuite, extraVars: Record<string, string> = {}, runLabel?: string): Promise<{ suiteName: string; passed: number; failed: number; breakingRequests: number; results: RequestTestResult[] }> {
+  private async runSuiteInternal(suite: TestSuite, extraVars: Record<string, string> = {}, runLabel?: string): Promise<{ suiteName: string; passed: number; failed: number; breakingRequests: number; slaViolations: number; results: RequestTestResult[] }> {
     const results: RequestTestResult[] = [];
     for (const reqId of suite.requestIds) {
       const req = this.findRequest(reqId);
       if (!req) { continue; }
       const outcome = await this.executeRequest(req, extraVars);
       if ('error' in outcome) {
-        results.push({ requestId: req.id, requestName: req.name, status: null, error: outcome.error, passed: 0, failed: 0, details: [] });
+        // Errored request: existing failure handling only — no SLA
+        // violation is counted for a request that never completed.
+        results.push({ requestId: req.id, requestName: req.name, status: null, error: outcome.error, passed: 0, failed: 0, details: [], method: req.method, url: req.url });
       } else {
         const details = evaluateAssertions(outcome.result, req.assertions || []);
         const schemaDetail = evaluateJsonSchemaAssertion(outcome.result, req.jsonSchema);
         if (schemaDetail) { details.push(schemaDetail); }
-        // v0.3.6: a response over the request's SLA limit fails the test.
-        const slaDetail = evaluateSlaAssertion(outcome.result, req.slaMs);
+        // v0.3.6: suite SLA (suite limit wins; a per-request limit is
+        // the fallback). Over the limit = one failed result; exactly
+        // equal passes. One detail at most — never double-counted.
+        const slaLimit = sanitiseSlaMs(suite.slaMs) ?? sanitiseSlaMs(req.slaMs);
+        const slaDetail = slaViolationDetail(outcome.result.timeMs, slaLimit);
         if (slaDetail) { details.push(slaDetail); }
         // v0.3.4: a GraphQL "errors" array fails the result even on HTTP 200.
         const gqlDetail = req.kind === 'graphql' ? graphqlErrorDetail(outcome.result) : null;
@@ -648,20 +653,25 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           requestId: req.id, requestName: req.name, status: outcome.result.status,
           passed: details.filter((d) => d.passed).length, failed: details.filter((d) => !d.passed).length, details,
           breakingChanges: breaking ?? undefined,
-          timeMs: outcome.result.timeMs, slaMs: sanitiseSlaMs(req.slaMs),
+          timeMs: outcome.result.timeMs,
+          slaMs: sanitiseSlaMs(suite.slaMs) ?? sanitiseSlaMs(req.slaMs),
+          slaViolation: slaDetail !== null,
+          method: req.method, url: req.url,
         });
       }
     }
     const passed = results.reduce((n, r) => n + r.passed, 0);
     const failed = results.reduce((n, r) => n + r.failed, 0);
     const breakingRequests = results.filter((r) => r.breakingChanges && !r.breakingChanges.compatible).length;
+    const slaViolations = countSlaViolations(results);
     this.state.testRuns.unshift({
       id: newId('run'), suiteName: runLabel || suite.name, executedAt: new Date().toISOString(), passed, failed, results,
+      slaMs: sanitiseSlaMs(suite.slaMs), slaViolations,
     });
     this.state.testRuns = this.state.testRuns.slice(0, 20);
     await this.save();
     this.postState();
-    return { suiteName: runLabel || suite.name, passed, failed, breakingRequests, results };
+    return { suiteName: runLabel || suite.name, passed, failed, breakingRequests, slaViolations, results };
   }
 
   private findRequest(id: string): ApiRequest | undefined {
@@ -795,8 +805,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // token exactly as a manual Send would — the tool output is status + body.
   // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
   // v0.3.2 breaking-change check (13), the v0.3.3 report + OpenAPI
-  // exports (15), the v0.3.4 GraphQL send (16) and the v0.3.5 test-data
-  // generator (17). The AI tools call the same local Ollama helpers as
+  // exports (15), the v0.3.4 GraphQL send (16), the v0.3.5 test-data
+  // generator (17) and the v0.3.6 HTML report export (18). The AI tools
+  // call the same local Ollama helpers as
   // the sidebar; when Ollama is down they fall back to the rule-based
   // versions and say so.
   private mcpContext(): McpContext {
@@ -959,7 +970,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         }
         return { error: 'No response yet for this request — send it first, or start Ollama for AI generation.' };
       },
-      listSuites: () => this.state.suites.map((s) => ({ id: s.id, name: s.name, requestIds: s.requestIds.slice() })),
+      listSuites: () => this.state.suites.map((s) => ({ id: s.id, name: s.name, requestIds: s.requestIds.slice(), slaMs: s.slaMs })),
       runSuite: async (nameOrId) => {
         const suite = this.state.suites.find((s) => s.id === nameOrId)
           || this.state.suites.find((s) => s.name.toLowerCase() === nameOrId.toLowerCase());
@@ -967,6 +978,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const summary = await this.runSuiteInternal(suite);
         return {
           suiteName: summary.suiteName, passed: summary.passed, failed: summary.failed,
+          slaViolations: summary.slaViolations,
           results: summary.results.map((r) => ({ requestName: r.requestName, status: r.status, passed: r.passed, failed: r.failed, error: r.error })),
         };
       },
@@ -1008,6 +1020,14 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           : this.state.testRuns[0];
         if (!run) { return { error: runId ? 'No test run with that id' : 'No test runs recorded yet — run a test or a suite first.' }; }
         return { text: exportTestReportMarkdown(run) };
+      },
+      // v0.3.6: same run as a shareable, self-contained HTML report.
+      exportReportHtml: (runId) => {
+        const run = runId
+          ? this.state.testRuns.find((r) => r.id === runId)
+          : this.state.testRuns[0];
+        if (!run) { return { error: runId ? 'No test run with that id' : 'No test runs recorded yet — run a test or a suite first.' }; }
+        return { text: exportTestReportHtml(run) };
       },
       // v0.3.3: export a collection as an OpenAPI 3 document. The last
       // observed status per request (when known) is added next to the
@@ -1313,12 +1333,12 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
           this.view?.webview.postMessage({ type: 'dataDrivenResult', ok: false, error: err instanceof Error ? err.message : String(err) });
           break;
         }
-        const perRow: Array<{ rowIndex: number; row: Record<string, string>; passed: number; failed: number; breakingRequests: number; results: Array<{ requestName: string; status: number | null; passed: number; failed: number; breaking: number; nonBreaking: number; error?: string }> }> = [];
+        const perRow: Array<{ rowIndex: number; row: Record<string, string>; passed: number; failed: number; breakingRequests: number; slaViolations: number; results: Array<{ requestName: string; status: number | null; passed: number; failed: number; breaking: number; nonBreaking: number; error?: string }> }> = [];
         for (let i = 0; i < rows.length; i++) {
           const summary = await this.runSuiteInternal(suite, rows[i], `${suite.name} — row ${i + 1}`);
           perRow.push({
             rowIndex: i + 1, row: rows[i], passed: summary.passed, failed: summary.failed,
-            breakingRequests: summary.breakingRequests,
+            breakingRequests: summary.breakingRequests, slaViolations: summary.slaViolations,
             results: summary.results.map((r) => ({
               requestName: r.requestName, status: r.status, passed: r.passed, failed: r.failed, error: r.error,
               breaking: r.breakingChanges ? r.breakingChanges.breaking.length : 0,
@@ -1533,31 +1553,37 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         break;
       }
       case 'exportEnvironments': {
-        const exported = exportEnvironmentsJson(this.state.environments);
-        const note = exported.excludedSecrets.length
-          ? `Exported ${this.state.environments.length} environment(s). Excluded ${exported.excludedSecrets.length} secret-looking variable(s) (${exported.excludedSecrets.join(', ')}) — their values were not included.`
+        const json = exportEnvironments(this.state.environments);
+        const redacted = this.state.environments.reduce(
+          (n, e) => n + Object.keys(e.variables).filter((k) => /token|secret|password|passwd|api[-_]?key|auth|credential/i.test(k)).length, 0);
+        const note = redacted
+          ? `Exported ${this.state.environments.length} environment(s). ${redacted} secret-looking variable(s) were redacted (empty value, listed in redactedKeys) — re-enter them after importing.`
           : `Exported ${this.state.environments.length} environment(s). No secret-looking variables were found.`;
-        this.view?.webview.postMessage({ type: 'exportResult', ok: true, json: exported.json, copy: true, message: note });
+        this.view?.webview.postMessage({ type: 'exportResult', ok: true, json, copy: true, message: note, target: 'env' });
         break;
       }
       case 'importEnvironments': {
-        try {
-          const imported = parseImportedEnvironments(String(msg.text || ''));
-          const existingNames = new Set(this.state.environments.map((e) => e.name.toLowerCase()));
-          for (const env of imported.environments) {
-            if (existingNames.has(env.name.toLowerCase())) { env.name = `${env.name} (imported)`; }
-            existingNames.add(env.name.toLowerCase());
-            this.state.environments.push(env);
-          }
-          await this.save();
-          const dropped = imported.droppedSecrets.length
-            ? ` Dropped ${imported.droppedSecrets.length} secret-looking variable(s) (${imported.droppedSecrets.join(', ')}) — add real secrets in the request Auth field, where they stay in your OS keychain.`
-            : '';
-          this.view?.webview.postMessage({ type: 'importResult', ok: true, message: `Imported ${imported.environments.length} environment(s): ${imported.environments.map((e) => e.name).join(', ')}.${dropped}` });
-          this.postState();
-        } catch (err) {
-          this.view?.webview.postMessage({ type: 'importResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+        const imported = importEnvironments(String(msg.text || ''), this.state.environments);
+        if ('error' in imported) {
+          this.view?.webview.postMessage({ type: 'importResult', ok: false, error: imported.error, target: 'env' });
+          break;
         }
+        this.state.environments = imported.environments;
+        // Same-name environments kept their ids, so the active
+        // environment selection is preserved. If it somehow vanished,
+        // fall back to the first environment.
+        if (!this.state.environments.some((e) => e.id === this.state.activeEnvId)) {
+          this.state.activeEnvId = this.state.environments[0]?.id || '';
+        }
+        await this.save();
+        const parts: string[] = [];
+        if (imported.added.length) { parts.push(`added ${imported.added.join(', ')}`); }
+        if (imported.updated.length) { parts.push(`updated ${imported.updated.join(', ')}`); }
+        const redactedNote = imported.redactedKeys.length
+          ? ` These secret-looking values were redacted and need re-entering locally: ${imported.redactedKeys.join(', ')}.`
+          : '';
+        this.view?.webview.postMessage({ type: 'importResult', ok: true, target: 'env', message: `Imported environments: ${parts.join('; ')}.${redactedNote}` });
+        this.postState();
         break;
       }
       case 'exportCollectionOpenApi': {
@@ -1699,7 +1725,7 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const name = String(msg.name || '').trim();
         const requestIds = Array.isArray(msg.requestIds) ? (msg.requestIds as string[]) : [];
         if (name && requestIds.length > 0) {
-          this.state.suites.push({ id: newId('suite'), name, requestIds });
+          this.state.suites.push({ id: newId('suite'), name, requestIds, slaMs: sanitiseSlaMs(msg.slaMs) });
           await this.save(); this.postState();
         }
         break;

@@ -2,9 +2,9 @@
 
 ## 0.3.6
 
-- **Shareable HTML collection-run report:** "Export HTML report" on any recent test run saves one self-contained `.html` file (inline CSS, no scripts, no external resources) with pass/fail per request, HTTP status, response times, assertion results, breaking-change counts and summary cards (average/slowest response, SLA breaches). No secrets are ever included. The Markdown report now also lists each request's response time and SLA verdict.
-- **Environment import/export with secrets excluded:** export all environments as JSON with every secret-looking variable (token, password, api_key, auth, credential, …) left out and named; import an ApiDiya environment export or a Postman environment file, with secret-looking variables dropped on import too. Real secrets stay in the request Auth field, in the OS keychain, local only.
-- **Response-time SLA assertion:** a per-request SLA limit (ms) in the Assertions section; single, suite, data-driven, monitor and regression runs fail the request when a response crosses the limit.
+- **Shareable HTML collection-run report:** "Export HTML report" on any recent test run saves one self-contained `.html` file (inline CSS, no scripts, no external resources) with pass/fail per request, method/URL, HTTP status, response times, assertion results, breaking-change counts and summary cards (average/slowest response, SLA violations highlighted). All request-derived text is HTML-escaped and no secrets are ever included. The Markdown report now also lists method/URL, response time and SLA violations. New MCP tool `apidiya_export_report_html` (18 tools).
+- **Environment import/export with secrets excluded:** export all environments as JSON with secret-looking variables (token, secret, password, api key, auth, credential, …) redacted to empty and listed in `redactedKeys`; import merges by name (same name updates in place, new name is added) and reports which redacted values to re-enter. Real secrets stay in the request Auth field, in the OS keychain, local only.
+- **Suite response-time SLA:** an optional SLA (ms) on a test suite; suite, data-driven and monitor runs fail any request slower than the limit ("SLA exceeded: 812 ms > 500 ms limit"), exactly equal passes, errored requests are not double-counted, and run summaries count SLA violations.
 
 ## 0.3.5
 

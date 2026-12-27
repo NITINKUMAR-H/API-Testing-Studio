@@ -280,7 +280,11 @@ export interface Assertion {
 
 export interface AssertionResult { assertion: Assertion; passed: boolean; message: string; }
 
-export interface TestSuite { id: string; name: string; requestIds: string[]; }
+export interface TestSuite {
+  id: string; name: string; requestIds: string[];
+  /** v0.3.6: suite response-time SLA in ms. Empty/undefined = no SLA. */
+  slaMs?: number;
+}
 
 export interface RequestTestResult {
   requestId: string; requestName: string;
@@ -291,6 +295,11 @@ export interface RequestTestResult {
   /** v0.3.6: measured response time and the SLA limit it was judged against, when set. */
   timeMs?: number;
   slaMs?: number;
+  /** v0.3.6: true when the response time exceeded the SLA limit. */
+  slaViolation?: boolean;
+  /** v0.3.6: method + URL template, for reports (never the substituted URL). */
+  method?: string;
+  url?: string;
 }
 
 export interface MockEndpoint {
@@ -373,21 +382,28 @@ export function evaluateAssertions(result: HttpResult, assertions: Assertion[]):
 }
 
 /**
- * v0.3.6: response-time SLA assertion. Returns null when no positive
- * limit is set. A response at or over the limit fails the test, exactly
- * like a failed assertion, so suite/monitor pass-fail counts include it.
+ * v0.3.6: response-time SLA. A suite may carry an slaMs limit; every
+ * request in a suite run (normal, data-driven, monitor) that completes
+ * slower than the limit counts as a FAILED result. Exactly equal to the
+ * limit passes; 1 ms over fails. A request that errors (no response,
+ * timeMs null) returns null here — it keeps its existing failure
+ * handling and is never double-counted as an SLA violation.
  */
-export function evaluateSlaAssertion(result: HttpResult, slaMs: number | undefined): AssertionResult | null {
+export function slaViolationDetail(timeMs: number | null | undefined, slaMs: number | undefined): AssertionResult | null {
   const limit = Number(slaMs);
   if (!Number.isFinite(limit) || limit <= 0) { return null; }
-  const passed = result.timeMs < limit;
+  if (typeof timeMs !== 'number' || !Number.isFinite(timeMs)) { return null; }
+  if (timeMs <= limit) { return null; }
   return {
     assertion: { id: 'sla', kind: 'timeUnder', expected: String(limit) },
-    passed,
-    message: passed
-      ? `SLA met: ${result.timeMs}ms is under the ${limit}ms limit`
-      : `SLA breached: ${result.timeMs}ms is over the ${limit}ms limit`,
+    passed: false,
+    message: `SLA exceeded: ${timeMs} ms > ${limit} ms limit`,
   };
+}
+
+/** Back-compat wrapper: SLA detail for a finished HTTP result, or null. */
+export function evaluateSlaAssertion(result: HttpResult, slaMs: number | undefined): AssertionResult | null {
+  return slaViolationDetail(result.timeMs, slaMs);
 }
 
 /** Normalise an SLA value coming from the webview or an import. */
@@ -1419,6 +1435,31 @@ function reportAssertionLine(d: AssertionResult): string {
 export interface TestRun {
   id: string; suiteName: string; executedAt: string;
   passed: number; failed: number; results: RequestTestResult[];
+  /** v0.3.6: suite SLA limit for this run, and how many requests exceeded it. */
+  slaMs?: number;
+  slaViolations?: number;
+}
+
+/** Count SLA violations in a run's results (flag first, then time vs limit). */
+export function countSlaViolations(results: RequestTestResult[]): number {
+  return results.filter((r) => r.slaViolation === true
+    || (typeof r.slaMs === 'number' && r.slaMs > 0 && typeof r.timeMs === 'number' && r.timeMs > r.slaMs)).length;
+}
+
+/** Redact secret-looking query parameter values in a URL for reports. */
+export function redactUrlSecrets(url: string): string {
+  const q = url.indexOf('?');
+  if (q < 0) { return url; }
+  const base = url.slice(0, q);
+  const pairs = url.slice(q + 1).split('&').map((pair) => {
+    const eq = pair.indexOf('=');
+    if (eq < 0) { return pair; }
+    const key = pair.slice(0, eq);
+    let decoded = key;
+    try { decoded = decodeURIComponent(key); } catch { /* keep raw key */ }
+    return isSecretVariableName(decoded) ? `${key}=***` : pair;
+  });
+  return `${base}?${pairs.join('&')}`;
 }
 
 /** Render a recorded test run as Markdown. Never includes secrets (see reportAssertionLine). */
@@ -1430,6 +1471,10 @@ export function exportTestReportMarkdown(run: TestRun): string {
     `Result: ${run.passed} passed, ${run.failed} failed`,
     '',
   ];
+  const slaViolations = typeof run.slaViolations === 'number' ? run.slaViolations : countSlaViolations(run.results);
+  if (slaViolations > 0) {
+    lines.splice(4, 0, `SLA violations: ${slaViolations}${typeof run.slaMs === 'number' ? ` (limit ${run.slaMs} ms)` : ''}`);
+  }
   if (run.results.length === 0) {
     lines.push('_No requests in this run._');
     return lines.join('\n');
@@ -1437,9 +1482,10 @@ export function exportTestReportMarkdown(run: TestRun): string {
   for (const r of run.results) {
     const status = r.error ? `error: ${r.error}` : `HTTP ${r.status ?? '?'}`;
     lines.push(`## ${r.requestName} — ${r.passed} passed, ${r.failed} failed (${status})`);
+    if (r.method || r.url) { lines.push(`- ${r.method || ''} ${r.url ? redactUrlSecrets(r.url) : ''}`.trim()); }
     if (typeof r.timeMs === 'number') {
       const sla = typeof r.slaMs === 'number' && r.slaMs > 0
-        ? (r.timeMs < r.slaMs ? ` · SLA ${r.slaMs}ms met` : ` · SLA ${r.slaMs}ms BREACHED`)
+        ? (r.timeMs <= r.slaMs ? ` · SLA ${r.slaMs}ms met` : ` · SLA ${r.slaMs}ms BREACHED`)
         : '';
       lines.push(`- Response time: ${r.timeMs}ms${sla}`);
     }
@@ -1474,17 +1520,22 @@ export function exportTestReportHtml(run: TestRun): string {
   const times = run.results.map((r) => r.timeMs).filter((n): n is number => typeof n === 'number');
   const avgMs = times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null;
   const slowestMs = times.length ? Math.max(...times) : null;
-  const slaBreaches = run.results.filter((r) => typeof r.slaMs === 'number' && r.slaMs > 0 && typeof r.timeMs === 'number' && r.timeMs >= r.slaMs).length;
+  const slaBreaches = typeof run.slaViolations === 'number' ? run.slaViolations : countSlaViolations(run.results);
   const verdict = run.failed === 0 && failedRequests === 0 ? 'PASS' : 'FAIL';
   const rows = run.results.map((r) => {
     const ok = !r.error && r.failed === 0;
     const status = r.error ? `error: ${r.error}` : `HTTP ${r.status ?? '?'}`;
     const time = typeof r.timeMs === 'number' ? `${r.timeMs} ms` : '—';
+    const violated = r.slaViolation === true
+      || (typeof r.slaMs === 'number' && r.slaMs > 0 && typeof r.timeMs === 'number' && r.timeMs > r.slaMs);
     const sla = typeof r.slaMs === 'number' && r.slaMs > 0
-      ? (typeof r.timeMs === 'number' && r.timeMs >= r.slaMs
-        ? `<span class="bad">SLA ${r.slaMs} ms breached</span>`
+      ? (violated
+        ? `<span class="bad"><strong>SLA exceeded: ${r.timeMs} ms &gt; ${r.slaMs} ms limit</strong></span>`
         : `<span class="ok">SLA ${r.slaMs} ms met</span>`)
       : '—';
+    const methodUrl = (r.method || r.url)
+      ? `<div class="sub">${escapeHtml(r.method || '')} ${escapeHtml(r.url ? redactUrlSecrets(r.url) : '')}</div>`
+      : '';
     const details = r.details.map((d) => {
       const line = reportAssertionLine(d).replace(/^- /, '');
       return `<li class="${d.passed ? 'ok' : 'bad'}">${escapeHtml(line)}</li>`;
@@ -1493,7 +1544,7 @@ export function exportTestReportHtml(run: TestRun): string {
       ? `<div>Breaking changes: ${r.breakingChanges.breaking.length} breaking, ${r.breakingChanges.nonBreaking.length} non-breaking</div>`
         + r.breakingChanges.breaking.map((c) => `<div class="bad">[breaking] ${escapeHtml(c.path)}: ${escapeHtml(c.message)}</div>`).join('')
       : '';
-    return `<tr class="${ok ? '' : 'rowfail'}"><td><strong>${escapeHtml(r.requestName)}</strong>${details ? `<ul>${details}</ul>` : ''}${breaking}</td>`
+    return `<tr class="${violated ? 'rowfail sla-violation' : ok ? '' : 'rowfail'}"><td><strong>${escapeHtml(r.requestName)}</strong>${methodUrl}${details ? `<ul>${details}</ul>` : ''}${breaking}</td>`
       + `<td>${escapeHtml(status)}</td><td>${time}</td><td>${sla}</td>`
       + `<td>${r.passed} passed<br>${r.failed} failed</td>`
       + `<td class="${ok ? 'ok' : 'bad'}"><strong>${ok ? 'PASS' : 'FAIL'}</strong></td></tr>`;
@@ -1511,7 +1562,7 @@ h1{font-size:20px;margin:0 0 4px}.sub{color:#5a6577;margin:0 0 16px}
 table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #dde2ea;border-radius:10px;overflow:hidden}
 th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #e7ebf1;vertical-align:top;font-size:14px}
 th{background:#eef1f6}.rowfail{background:#fff5f5}
-.ok{color:#137333}.bad{color:#b3261e}ul{margin:6px 0 0;padding-left:18px}
+.ok{color:#137333}.bad{color:#b3261e}.sla-violation{background:#fdecea;outline:2px solid #b3261e}ul{margin:6px 0 0;padding-left:18px}
 footer{color:#5a6577;font-size:12px;margin-top:16px}
 </style></head><body>
 <h1>ApiDiya test report — ${escapeHtml(run.suiteName)}</h1>
@@ -1522,7 +1573,7 @@ footer{color:#5a6577;font-size:12px;margin-top:16px}
 <div class="card"><b>${run.failed}</b><span>Assertions failed</span></div>
 <div class="card"><b>${avgMs === null ? '—' : `${avgMs} ms`}</b><span>Average response</span></div>
 <div class="card"><b>${slowestMs === null ? '—' : `${slowestMs} ms`}</b><span>Slowest response</span></div>
-<div class="card"><b>${slaBreaches}</b><span>SLA breaches</span></div>
+<div class="card"><b>${slaBreaches}</b><span>SLA violations</span></div>
 </div>
 ${totalRequests === 0 ? '<p>No requests in this run.</p>' : `<table><thead><tr><th>Request</th><th>Status</th><th>Response time</th><th>SLA</th><th>Assertions</th><th>Result</th></tr></thead><tbody>\n${rows}\n</tbody></table>`}
 <footer>Generated by ApiDiya. This report contains no secrets: auth values and secret-named headers are never included.</footer>
@@ -1532,107 +1583,144 @@ ${totalRequests === 0 ? '<p>No requests in this run.</p>' : `<table><thead><tr><
 // --- v0.3.6: environment import/export, secrets excluded ------------------
 // Environments are plain variables in local editor storage; real secrets
 // belong in the Auth field, which lives in the OS keychain and is never
-// part of an environment. Even so, a variable whose NAME looks like a
-// secret (token, password, api_key, ...) is excluded from every export
-// and dropped on every import, so a shared environment file can never
-// carry a secret value by accident. Only the excluded names are listed,
-// so the person importing knows what to fill in locally.
+// part of an environment. Even so, a variable whose KEY looks like a
+// secret (token, secret, password, api key, auth, credential, ...) is
+// exported with an empty value and its key listed in redactedKeys, so a
+// shared environment file can never carry a secret value by accident.
+// On import the same rule applies: secret-looking values in the file are
+// never imported — the key arrives empty and is reported as needing its
+// value re-entered locally.
 
-const SECRET_NAME_RE = /(pass(word|wd)?|secret|token|api[_-]?key|apikey|auth|credential|private[_-]?key|client[_-]?secret|access[_-]?key|session|cookie|bearer|otp|pin\b)/i;
+const SECRET_NAME_RE = /token|secret|password|passwd|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|session|cookie|bearer/i;
 
 export function isSecretVariableName(name: string): boolean {
   return SECRET_NAME_RE.test(name);
 }
 
-export interface EnvironmentExport {
-  json: string;
-  /** Names of variables left out because they look like secrets. */
-  excludedSecrets: string[];
+export interface ExportedEnvironment {
+  name: string;
+  variables: Record<string, string>;
+  redactedKeys: string[];
 }
 
-/** Export environments as JSON with every secret-looking variable removed. */
-export function exportEnvironmentsJson(environments: Environment[]): EnvironmentExport {
-  const excludedSecrets: string[] = [];
-  const exported = environments.map((env) => {
+/**
+ * Export environments as a JSON string:
+ * { "type": "apidiya-environments", "version": 1,
+ *   "environments": [{ "name", "variables", "redactedKeys" }] }
+ * Secret-looking keys are exported empty and listed in redactedKeys.
+ */
+export function exportEnvironments(environments: Environment[]): string {
+  const exported: ExportedEnvironment[] = environments.map((env) => {
     const variables: Record<string, string> = {};
-    const secretsExcluded: string[] = [];
+    const redactedKeys: string[] = [];
     for (const [key, value] of Object.entries(env.variables || {})) {
-      if (isSecretVariableName(key)) { secretsExcluded.push(key); excludedSecrets.push(key); }
+      if (isSecretVariableName(key)) { variables[key] = ''; redactedKeys.push(key); }
       else { variables[key] = value; }
     }
-    return { name: env.name, variables, secretsExcluded };
+    return { name: env.name, variables, redactedKeys };
   });
-  const doc = {
-    apidiyaEnvironments: 1,
-    exportedAt: new Date().toISOString(),
-    note: 'Secret-looking variables are excluded on purpose. Fill them in locally after importing; real secrets belong in the request Auth field (OS keychain), not in environment variables.',
-    environments: exported,
-  };
-  return { json: JSON.stringify(doc, null, 2), excludedSecrets };
+  return JSON.stringify({ type: 'apidiya-environments', version: 1, environments: exported }, null, 2);
 }
 
-export interface EnvironmentImport {
+export interface EnvironmentImportResult {
   environments: Environment[];
-  /** Names dropped on import because they look like secrets. */
-  droppedSecrets: string[];
+  added: string[];
+  updated: string[];
+  /** "EnvironmentName.key" entries whose values must be re-entered locally. */
+  redactedKeys: string[];
 }
 
 const MAX_IMPORTED_ENVIRONMENTS = 20;
 const MAX_IMPORTED_VARIABLES = 200;
 
 /**
- * Parse an environment file: ApiDiya export, a plain {environments:[...]}
- * or {name, variables} document, or a Postman environment
- * ({name, values:[{key,value,enabled,type}]}). Secret-looking variables
- * are dropped, never imported. Throws with a plain message on bad input.
+ * Import an ApiDiya environments export and merge it into `existing`:
+ * same name replaces that environment's variables in place (its id — and
+ * therefore the active-environment selection — is preserved); a new name
+ * is added. Returns the merged list plus a summary, or a plain error
+ * string for invalid input, in which case nothing is changed. The
+ * `existing` array and its environments are never mutated.
  */
-export function parseImportedEnvironments(text: string): EnvironmentImport {
-  let json: unknown;
-  try { json = JSON.parse(text); } catch { throw new Error('That text is not valid JSON. Paste a full environment JSON document.'); }
-  if (!json || typeof json !== 'object') { throw new Error('Expected a JSON object at the top level.'); }
-  const obj = json as Record<string, unknown>;
-  let rawList: Array<Record<string, unknown>> = [];
-  if (Array.isArray(obj.environments)) {
-    rawList = obj.environments as Array<Record<string, unknown>>;
-  } else if (obj.variables && typeof obj.variables === 'object' || Array.isArray(obj.values)) {
-    rawList = [obj];
-  } else {
-    throw new Error('No environments found. Export environments from ApiDiya, or paste a Postman environment JSON.');
+export function importEnvironments(json: string, existing: Environment[]): EnvironmentImportResult | { error: string } {
+  let parsed: unknown;
+  try { parsed = JSON.parse(json); } catch { return { error: 'That text is not valid JSON. Paste a full ApiDiya environments export.' }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { error: 'Expected a JSON object from an ApiDiya environments export.' };
   }
-  const droppedSecrets: string[] = [];
-  const environments: Environment[] = [];
-  for (const raw of rawList.slice(0, MAX_IMPORTED_ENVIRONMENTS)) {
-    if (!raw || typeof raw !== 'object') { continue; }
+  const doc = parsed as Record<string, unknown>;
+  if (doc.type !== 'apidiya-environments') {
+    return { error: 'That is not an ApiDiya environments export (missing "type": "apidiya-environments"). Nothing was changed.' };
+  }
+  if (doc.version !== 1) {
+    return { error: `Unsupported environments export version: ${String(doc.version)}. Nothing was changed.` };
+  }
+  if (!Array.isArray(doc.environments)) {
+    return { error: 'The export has no "environments" list. Nothing was changed.' };
+  }
+  if (doc.environments.length > MAX_IMPORTED_ENVIRONMENTS) {
+    return { error: `Too many environments in that file (max ${MAX_IMPORTED_ENVIRONMENTS}). Nothing was changed.` };
+  }
+  // Validate everything first, so a malformed entry changes nothing.
+  const incoming: ExportedEnvironment[] = [];
+  for (const raw of doc.environments as unknown[]) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: 'One environment entry is malformed. Nothing was changed.' };
+    }
+    const entry = raw as Record<string, unknown>;
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!name || name.length > 100) {
+      return { error: 'One environment has no valid name. Nothing was changed.' };
+    }
+    if (!entry.variables || typeof entry.variables !== 'object' || Array.isArray(entry.variables)) {
+      return { error: `Environment "${name}" has no variables object. Nothing was changed.` };
+    }
+    const rawVars = entry.variables as Record<string, unknown>;
+    if (Object.keys(rawVars).length > MAX_IMPORTED_VARIABLES) {
+      return { error: `Environment "${name}" has too many variables (max ${MAX_IMPORTED_VARIABLES}). Nothing was changed.` };
+    }
     const variables: Record<string, string> = {};
-    const put = (key: unknown, value: unknown): void => {
-      const name = String(key || '').trim();
-      if (!name || name.length > 100 || Object.keys(variables).length >= MAX_IMPORTED_VARIABLES) { return; }
-      if (isSecretVariableName(name)) { droppedSecrets.push(name); return; }
-      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-        variables[name] = String(value).slice(0, 10000);
+    for (const [key, value] of Object.entries(rawVars)) {
+      if (!key || key.length > 100) { return { error: `Environment "${name}" has an invalid variable name. Nothing was changed.` }; }
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+        return { error: `Variable "${key}" in "${name}" is not a text value. Nothing was changed.` };
       }
-    };
-    if (raw.variables && typeof raw.variables === 'object' && !Array.isArray(raw.variables)) {
-      for (const [k, v] of Object.entries(raw.variables as Record<string, unknown>)) { put(k, v); }
+      variables[key] = String(value).slice(0, 10000);
     }
-    if (Array.isArray(raw.values)) {
-      // Postman environment: skip disabled rows and rows typed "secret".
-      for (const row of raw.values as Array<Record<string, unknown>>) {
-        if (!row || typeof row !== 'object') { continue; }
-        if (row.enabled === false) { continue; }
-        if (String(row.type || '').toLowerCase() === 'secret') {
-          const name = String(row.key || '').trim();
-          if (name) { droppedSecrets.push(name); }
-          continue;
-        }
-        put(row.key, row.value);
-      }
-    }
-    const name = String(raw.name || 'Imported Environment').trim().slice(0, 100) || 'Imported Environment';
-    environments.push({ id: newId('env'), name, variables });
+    const redactedKeys = Array.isArray(entry.redactedKeys)
+      ? (entry.redactedKeys as unknown[]).filter((k): k is string => typeof k === 'string')
+      : [];
+    incoming.push({ name, variables, redactedKeys });
   }
-  if (environments.length === 0) { throw new Error('No environments found in that JSON.'); }
-  return { environments, droppedSecrets };
+  if (incoming.length === 0) { return { error: 'No environments found in that export. Nothing was changed.' }; }
+
+  const merged: Environment[] = existing.map((e) => ({ id: e.id, name: e.name, variables: { ...e.variables } }));
+  const added: string[] = [];
+  const updated: string[] = [];
+  const redactedKeys: string[] = [];
+  for (const entry of incoming) {
+    const variables: Record<string, string> = {};
+    for (const [key, value] of Object.entries(entry.variables)) {
+      if (isSecretVariableName(key)) {
+        variables[key] = '';
+        if (!redactedKeys.includes(`${entry.name}.${key}`)) { redactedKeys.push(`${entry.name}.${key}`); }
+      } else {
+        variables[key] = value;
+      }
+    }
+    for (const key of entry.redactedKeys) {
+      if (!(key in variables)) { variables[key] = ''; }
+      if (!redactedKeys.includes(`${entry.name}.${key}`)) { redactedKeys.push(`${entry.name}.${key}`); }
+    }
+    const found = merged.find((e) => e.name === entry.name);
+    if (found) {
+      found.variables = variables;
+      if (!updated.includes(entry.name)) { updated.push(entry.name); }
+    } else {
+      merged.push({ id: newId('env'), name: entry.name, variables });
+      added.push(entry.name);
+    }
+  }
+  return { environments: merged, added, updated, redactedKeys };
 }
 
 // --- OpenAPI export --------------------------------------------------------
