@@ -4,14 +4,14 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ApiCollection, ApiRequest, Assertion, BreakingChangeResult, DiffResult, Environment, HistoryEntry, HttpResult,
-  MockEndpoint, Monitor, MultipartInputPart, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, buildFinalUrl,
+  LoadTestSample, MockEndpoint, Monitor, MultipartInputPart, RegressionTest, RequestTestResult, ResponseTimeEntry, SseParser, TestRun, TestSuite, analyseSecurityHeaders, buildFinalUrl,
   buildGraphqlBody, buildHeaders, buildMultipartBody, buildOAuth2AuthorizeUrl, buildRegressionEntry, checkBreakingChangesAgainstSchema,
   countSchemaProperties, createPkceVerifier, diffResponses, evaluateAssertions, evaluateJsonSchemaAssertion,
-  countSlaViolations, evaluateRegressionSnapshot, exchangeOAuth2Code, evaluateSlaAssertion, exportCollectionOpenApi, exportEnvironments, exportTestReportHtml, exportTestReportMarkdown, extractJsonPathValue, importEnvironments, slaViolationDetail,
+  countSlaViolations, evaluateRegressionSnapshot, exchangeOAuth2Code, evaluateSlaAssertion, exportCollectionOpenApi, exportEnvironments, exportTestReportHtml, exportTestReportMarkdown, extractJsonPathValue, formatLoadTestSummary, importEnvironments, slaViolationDetail,
   findBrokenMonitors, findMock, generateCollectionDocs, generateSmartAssertions, generateSnippet, graphqlErrorDetail,
   inferSchemaFromValue, isMonitorDue, isOAuth2TokenExpired, isValidVariableName, maskCapturedValue, newId, parseCurlCommand, parseDataRows,
-  parseHeaders, parseImportedCollections, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
-  refreshOAuth2Token, sanitiseSlaMs, seedCollections, seedEnvironments, sendHttp, substituteVariables, trimResponseTimesTotal,
+  parseHarImport, parseHeaders, parseImportedCollections, parseIntrospectionTypes, parseOAuth2CallbackUrl, pkceChallenge, prettyPrint, redactHeaders,
+  refreshOAuth2Token, sanitiseLoadTestOptions, sanitiseSlaMs, seedCollections, seedEnvironments, sendHttp, substituteVariables, summariseLoadTest, trimResponseTimesTotal,
   validateResponseAgainstSchema, appendMonitor, appendResponseTimeEntry,
   GRAPHQL_INTROSPECTION_QUERY, MONITOR_INTERVALS,
 } from './api';
@@ -91,6 +91,9 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   private monitorTimer: NodeJS.Timeout | undefined;
   private monitorRunning = false;
   private oauth2Listener: http.Server | undefined;
+  // v0.3.7: one load test at a time — a second press while one runs is
+  // refused with a plain message instead of doubling the traffic.
+  private loadTestRunning = false;
   constructor(private readonly context: vscode.ExtensionContext, private state: State) {
     this.monitorTimer = setInterval(() => { void this.runDueMonitors(); }, 60_000);
   }
@@ -551,7 +554,13 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async executeRequest(request: ApiRequest, extraVars: Record<string, string> = {}): Promise<{ result: HttpResult } | { error: string }> {
+  // v0.3.7: opts.record === false is the load-test path — the send is
+  // identical (auth, variables incl. dynamic ones, GraphQL, OAuth2,
+  // multipart) but nothing is recorded: no last-response overwrite, no
+  // response-time history pollution, no auto-capture, 200 times over.
+  private async executeRequest(
+    request: ApiRequest, extraVars: Record<string, string> = {}, opts: { record?: boolean } = {},
+  ): Promise<{ result: HttpResult } | { error: string }> {
     const withAuth = await this.authFor(request);
     // v0.3.0: data-driven rows substitute {{variables}} into the URL,
     // headers, query params and body, on top of the active environment.
@@ -607,15 +616,49 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
     const headers = buildHeaders(substituted);
     try {
       const result = await sendHttp(method, finalUrl, headers, body);
-      this.recordLastResponse(request.id, { result });
-      this.recordResponseTime(request.id, result);
-      await this.applyAutoCapture(request, result);
+      if (opts.record !== false) {
+        this.recordLastResponse(request.id, { result });
+        this.recordResponseTime(request.id, result);
+        await this.applyAutoCapture(request, result);
+      }
       return { result };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.recordLastResponse(request.id, { error: message });
+      if (opts.record !== false) { this.recordLastResponse(request.id, { error: message }); }
       return { error: message };
     }
+  }
+
+  // v0.3.7: load test — send one request count times with a worker pool
+  // of `concurrency` senders. Count and concurrency are hard-capped by
+  // sanitiseLoadTestOptions (200 / 20) and the caller reports any cap.
+  // Each send goes through executeRequest, so auth, environments,
+  // captured variables and dynamic variables behave exactly as a manual
+  // Send — a fresh {{$guid}} per request included. Samples are only
+  // {status, timeMs}; bodies are discarded, nothing is stored.
+  private async runLoadTestInternal(
+    request: ApiRequest, count: number, concurrency: number,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<LoadTestSample[]> {
+    const samples: LoadTestSample[] = [];
+    let next = 0;
+    let done = 0;
+    const worker = async (): Promise<void> => {
+      while (next < count) {
+        next += 1;
+        const started = Date.now();
+        const outcome = await this.executeRequest(request, {}, { record: false });
+        if ('error' in outcome) {
+          samples.push({ status: null, timeMs: Date.now() - started, error: outcome.error });
+        } else {
+          samples.push({ status: outcome.result.status, timeMs: outcome.result.timeMs });
+        }
+        done += 1;
+        if (onProgress) { onProgress(done, count); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, count) }, () => worker()));
+    return samples;
   }
 
   // Run one suite and record the run (last 20 kept). Shared by the sidebar
@@ -806,13 +849,14 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
   // v0.2.5: all 12 tools (the spec's 10 + the 2 earlier extras), plus the
   // v0.3.2 breaking-change check (13), the v0.3.3 report + OpenAPI
   // exports (15), the v0.3.4 GraphQL send (16), the v0.3.5 test-data
-  // generator (17) and the v0.3.6 HTML report export (18). The AI tools
+  // generator (17), the v0.3.6 HTML report export (18) and the v0.3.7
+  // load test (19). The AI tools
   // call the same local Ollama helpers as
   // the sidebar; when Ollama is down they fall back to the rule-based
   // versions and say so.
   private mcpContext(): McpContext {
     return {
-      version: '0.3.6',
+      version: '0.3.7',
       listCollections: () => this.state.collections.map((c) => ({
         id: c.id, name: c.name,
         requests: c.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url })),
@@ -1057,6 +1101,27 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         const generated = await generateTestData(this.aiSettings(), schema);
         if (!generated.ok) { return { error: generated.error }; }
         return { text: generated.body };
+      },
+      // v0.3.7: load-test a saved request. Caps (200 total, 20 at
+      // once) are applied here and reported in the result text; the
+      // sends record nothing. One load test at a time, shared with the
+      // sidebar button.
+      loadTest: async (requestId, count, concurrency) => {
+        const req = this.findRequest(requestId);
+        if (!req) { return { error: 'No saved request with that id' }; }
+        if (this.loadTestRunning) { return { error: 'A load test is already running — wait for it to finish.' }; }
+        const opts = sanitiseLoadTestOptions(count, concurrency);
+        this.loadTestRunning = true;
+        try {
+          const samples = await this.runLoadTestInternal(req, opts.count, opts.concurrency);
+          return {
+            text: formatLoadTestSummary(summariseLoadTest(samples), {
+              requestName: req.name, count: opts.count, concurrency: opts.concurrency, capped: opts.capped,
+            }),
+          };
+        } finally {
+          this.loadTestRunning = false;
+        }
       },
     };
   }
@@ -1893,6 +1958,88 @@ class ApiStudioProvider implements vscode.WebviewViewProvider {
         } catch (err) {
           this.view?.webview.postMessage({ type: 'importResult', ok: false, error: err instanceof Error ? err.message : String(err) });
         }
+        break;
+      }
+      // v0.3.7: HAR import. Bearer/Basic secrets from the file go to the
+      // OS keychain (never into state); every other secret-looking
+      // header/query value was already dropped by the parser and is
+      // reported back so the user knows what to re-enter.
+      case 'importHar': {
+        try {
+          const result = parseHarImport(String(msg.text || ''));
+          for (const secret of result.secrets) {
+            await this.saveAuthSecret(secret.requestId, secret.authValue);
+          }
+          this.state.collections.push(result.collection);
+          await this.save();
+          this.view?.webview.postMessage({
+            type: 'harImportResult', ok: true,
+            imported: result.imported, skipped: result.skipped,
+            totalEntries: result.totalEntries, capped: result.capped,
+            collectionName: result.collection.name,
+            masked: result.masked.slice(0, 20), maskedTotal: result.masked.length,
+          });
+          this.postState();
+        } catch (err) {
+          this.view?.webview.postMessage({ type: 'harImportResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        break;
+      }
+      // v0.3.7: load test the request in the builder. Caps are applied
+      // here and reported; progress posts as samples complete.
+      case 'runLoadTest': {
+        if (!request) { break; }
+        if (this.loadTestRunning) {
+          this.view?.webview.postMessage({ type: 'loadTestResult', ok: false, error: 'A load test is already running — wait for it to finish.' });
+          break;
+        }
+        const opts = sanitiseLoadTestOptions(msg.count, msg.concurrency);
+        this.loadTestRunning = true;
+        try {
+          const samples = await this.runLoadTestInternal(request, opts.count, opts.concurrency, (done, total) => {
+            this.view?.webview.postMessage({ type: 'loadTestProgress', done, total });
+          });
+          this.view?.webview.postMessage({
+            type: 'loadTestResult', ok: true,
+            requestName: request.name || 'Untitled Request',
+            count: opts.count, concurrency: opts.concurrency, capped: opts.capped,
+            summary: summariseLoadTest(samples),
+          });
+        } catch (err) {
+          this.view?.webview.postMessage({ type: 'loadTestResult', ok: false, error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          this.loadTestRunning = false;
+        }
+        break;
+      }
+      // v0.3.7: security header check. With headers from the last
+      // response it only reads them; with fresh=true (or no last
+      // response) it sends the builder request once, normally, and
+      // reads that response's headers. No probes, no payloads.
+      case 'checkSecurityHeaders': {
+        const givenHeaders = Array.isArray(msg.headers) ? (msg.headers as Array<{ key: string; value: string }>) : undefined;
+        if (givenHeaders && givenHeaders.length > 0 && msg.fresh !== true) {
+          this.view?.webview.postMessage({
+            type: 'securityHeaderResult', ok: true, source: 'last response',
+            report: analyseSecurityHeaders(givenHeaders, typeof msg.url === 'string' ? msg.url : undefined),
+          });
+          break;
+        }
+        if (!request) {
+          this.view?.webview.postMessage({ type: 'securityHeaderResult', ok: false, error: 'No response yet — press Send first, or use "Send fresh & check".' });
+          break;
+        }
+        const outcome = await this.executeRequest(request);
+        if ('error' in outcome) {
+          this.view?.webview.postMessage({ type: 'securityHeaderResult', ok: false, error: `The request could not be sent: ${outcome.error}` });
+          break;
+        }
+        const vars = await this.varsFor();
+        this.view?.webview.postMessage({
+          type: 'securityHeaderResult', ok: true, source: 'fresh send just now',
+          status: outcome.result.status,
+          report: analyseSecurityHeaders(outcome.result.headers, substituteVariables(request.url, vars)),
+        });
         break;
       }
       case 'addMock': {

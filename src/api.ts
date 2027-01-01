@@ -79,10 +79,60 @@ export function newId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${counter}`;
 }
 
-/** Replace {{variable}} tokens from the active environment. Unknown tokens are left as-is. */
+/**
+ * Replace {{variable}} tokens from the active environment. Unknown tokens
+ * are left as-is. v0.3.7: dynamic variables ({{$timestamp}} and friends,
+ * Postman-style) are resolved here too, so they work everywhere
+ * {{variables}} already resolve — URL, headers, query params, body,
+ * GraphQL query/variables and multipart text parts — with a fresh value
+ * on every send.
+ */
 export function substituteVariables(text: string, variables: Record<string, string>): string {
-  return text.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (whole, key: string) => {
+  const substituted = text.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (whole, key: string) => {
     return Object.prototype.hasOwnProperty.call(variables, key) ? variables[key] : whole;
+  });
+  return resolveDynamicVariables(substituted);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.7: dynamic variables. {{$timestamp}} (unix seconds),
+// {{$isoTimestamp}}, {{$guid}} (UUID v4), {{$randomInt}} (0-1000) and
+// {{$randomEmail}} are replaced with a fresh value at send time, each
+// occurrence separately. An unknown {{$...}} token is left exactly as
+// typed — never a crash, never silently emptied. The clock and random
+// source are parameters so tests can pin them; production uses the real
+// ones. Values are generated locally; nothing is sent anywhere to make
+// them, and a generated email is a made-up example address, not a real
+// person's.
+// ---------------------------------------------------------------------------
+
+export const DYNAMIC_VARIABLE_NAMES = ['$timestamp', '$isoTimestamp', '$guid', '$randomInt', '$randomEmail'];
+
+function dynamicGuid(random: () => number): string {
+  // UUID v4 shape: xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx.
+  const hex = (n: number): string => {
+    let out = '';
+    for (let i = 0; i < n; i++) { out += Math.floor(random() * 16).toString(16); }
+    return out;
+  };
+  const variant = '89ab'.charAt(Math.floor(random() * 4));
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${variant}${hex(3)}-${hex(12)}`;
+}
+
+/** Resolve {{$dynamic}} tokens. Unknown ones are left as-is. */
+export function resolveDynamicVariables(
+  text: string, now: Date = new Date(), random: () => number = Math.random,
+): string {
+  if (!text.includes('{{') || !text.includes('$')) { return text; }
+  return text.replace(/\{\{\s*(\$[A-Za-z0-9_.-]+)\s*\}\}/g, (whole, name: string) => {
+    switch (name) {
+      case '$timestamp': return String(Math.floor(now.getTime() / 1000));
+      case '$isoTimestamp': return now.toISOString();
+      case '$guid': return dynamicGuid(random);
+      case '$randomInt': return String(Math.floor(random() * 1001));
+      case '$randomEmail': return `user${Math.floor(random() * 100000)}@example.com`;
+      default: return whole;
+    }
   });
 }
 
@@ -169,6 +219,20 @@ export async function sendHttp(
     const bodyText = await response.text();
     const responseHeaders: HeaderPair[] = [];
     response.headers.forEach((value, key) => responseHeaders.push({ key, value }));
+    // v0.3.7: fetch combines multiple Set-Cookie headers into one
+    // comma-joined value, which cannot be split back reliably (cookie
+    // expiry dates contain commas). getSetCookie() returns them
+    // separately, so the security-header check can read each cookie's
+    // flags. When it is unavailable the combined value is kept as-is.
+    const getSetCookie = (response.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+    if (typeof getSetCookie === 'function') {
+      const cookies = getSetCookie.call(response.headers);
+      if (cookies.length > 0) {
+        const rest = responseHeaders.filter((h) => h.key.toLowerCase() !== 'set-cookie');
+        responseHeaders.length = 0;
+        responseHeaders.push(...rest, ...cookies.map((value) => ({ key: 'set-cookie', value })));
+      }
+    }
     return {
       status: response.status, statusText: response.statusText,
       timeMs: Date.now() - started,
@@ -664,6 +728,11 @@ export function parseImportedCollections(text: string): ApiCollection[] {
       }
     }
     return [...colIdByTag.entries()].map(([tag, id]) => ({ id, name: tag, requests: byTag.get(tag) as ApiRequest[] }));
+  }
+
+  const log = obj.log as Record<string, unknown> | undefined;
+  if (log && Array.isArray(log.entries)) {
+    throw new Error('That looks like a HAR file. Use the "Import from HAR" box below instead — it masks the real tokens and cookies a HAR file contains.');
   }
 
   throw new Error('Unrecognised format. Export from ApiDiya, or paste a Postman v2.1 collection or an OpenAPI 3 JSON document.');
@@ -2389,4 +2458,596 @@ export function buildMultipartBody(
   }
   chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
   return { body: Buffer.concat(chunks), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.7: load test statistics. The host sends one request N times with
+// a chosen concurrency (worker pool in extension.ts); everything here is
+// pure maths over the samples. Safety caps are hard: at most 200 total
+// requests and at most 20 at once, so a typo can never turn ApiDiya into
+// a traffic cannon against somebody's server. Percentiles use the
+// nearest-rank method over the requests that got a response (a refused
+// connection is fast for the wrong reason and would flatter the numbers);
+// failed means no response at all, or an HTTP status of 400 or above.
+// ---------------------------------------------------------------------------
+
+export const MAX_LOAD_TEST_REQUESTS = 200;
+export const MAX_LOAD_TEST_CONCURRENCY = 20;
+export const DEFAULT_LOAD_TEST_COUNT = 20;
+export const DEFAULT_LOAD_TEST_CONCURRENCY = 5;
+
+export interface LoadTestOptions {
+  count: number;
+  concurrency: number;
+  /** Plain-words notes for every value that had to be capped or fixed. */
+  capped: string[];
+}
+
+/** Clamp load-test count/concurrency into the safe range, saying what changed. */
+export function sanitiseLoadTestOptions(count: unknown, concurrency: unknown): LoadTestOptions {
+  const capped: string[] = [];
+  let n = Math.floor(Number(count));
+  if (!Number.isFinite(n) || n < 1) {
+    n = DEFAULT_LOAD_TEST_COUNT;
+    capped.push(`Request count was missing or invalid, so ${DEFAULT_LOAD_TEST_COUNT} was used.`);
+  } else if (n > MAX_LOAD_TEST_REQUESTS) {
+    capped.push(`Request count capped at ${MAX_LOAD_TEST_REQUESTS} (you asked for ${n}) — ApiDiya never sends more than ${MAX_LOAD_TEST_REQUESTS} load-test requests at a time.`);
+    n = MAX_LOAD_TEST_REQUESTS;
+  }
+  let c = Math.floor(Number(concurrency));
+  if (!Number.isFinite(c) || c < 1) {
+    c = DEFAULT_LOAD_TEST_CONCURRENCY;
+    capped.push(`Concurrency was missing or invalid, so ${DEFAULT_LOAD_TEST_CONCURRENCY} was used.`);
+  } else if (c > MAX_LOAD_TEST_CONCURRENCY) {
+    capped.push(`Concurrency capped at ${MAX_LOAD_TEST_CONCURRENCY} (you asked for ${c}) — ApiDiya never sends more than ${MAX_LOAD_TEST_CONCURRENCY} requests at once.`);
+    c = MAX_LOAD_TEST_CONCURRENCY;
+  }
+  if (c > n) { c = n; }
+  return { count: n, concurrency: c, capped };
+}
+
+export interface LoadTestSample {
+  /** HTTP status, or null when no response arrived (network error/timeout). */
+  status: number | null;
+  timeMs: number;
+  error?: string;
+}
+
+export interface LoadTestSummary {
+  total: number;
+  /** Responses received with a status below 400. */
+  succeeded: number;
+  /** No response, or a status of 400 or above. */
+  failed: number;
+  /** Failed as a percentage of total, one decimal place. */
+  errorRate: number;
+  /** "200": 18, "500": 2, "error": 1 — sorted by status, errors last. */
+  statusCounts: Record<string, number>;
+  /** Over the requests that got a response; null when none did. */
+  minMs: number | null;
+  maxMs: number | null;
+  avgMs: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  p99Ms: number | null;
+  /** Plain-words verdict. */
+  verdict: string;
+}
+
+/** Nearest-rank percentile of an ascending-sorted list. Empty list → null. */
+export function percentile(sortedAsc: number[], p: number): number | null {
+  if (sortedAsc.length === 0) { return null; }
+  const rank = Math.ceil((p / 100) * sortedAsc.length);
+  const index = Math.min(sortedAsc.length - 1, Math.max(0, rank - 1));
+  return sortedAsc[index];
+}
+
+function loadTestVerdict(total: number, failed: number, errorRate: number, p95: number | null): string {
+  if (total === 0) { return 'No requests were sent.'; }
+  if (failed === total) {
+    return 'Every request failed — check the URL, the auth, and that the server is actually up before reading anything into the timings.';
+  }
+  const speed = p95 === null ? ''
+    : p95 < 200 ? 'Fast: 95% of responses came back in under 200 ms.'
+    : p95 < 500 ? 'Reasonably fast: 95% of responses came back in under half a second.'
+    : p95 < 1000 ? 'A bit slow under this load: the slowest 5% took over half a second.'
+    : p95 < 3000 ? 'Slow under this load: the slowest 5% took over a second — worth profiling before real users hit it.'
+    : 'Very slow under this load: the slowest 5% took over 3 seconds.';
+  if (errorRate === 0) { return `No errors at all. ${speed}`; }
+  if (errorRate <= 5) { return `Mostly stable — ${errorRate}% of requests failed, which is worth a look but not a collapse. ${speed}`; }
+  if (errorRate <= 25) { return `Struggling — ${errorRate}% of requests failed under this load. ${speed}`; }
+  return `Breaking under this load — ${errorRate}% of requests failed. ${speed}`;
+}
+
+/** Summarise load-test samples into counts, percentiles and a verdict. */
+export function summariseLoadTest(samples: LoadTestSample[]): LoadTestSummary {
+  const total = samples.length;
+  const responded = samples.filter((s) => s.status !== null);
+  const failed = samples.filter((s) => s.status === null || (s.status as number) >= 400).length;
+  const succeeded = total - failed;
+  const errorRate = total === 0 ? 0 : Math.round((failed / total) * 1000) / 10;
+  const counts = new Map<string, number>();
+  for (const s of samples) {
+    const key = s.status === null ? 'error' : String(s.status);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const statusCounts: Record<string, number> = {};
+  for (const key of [...counts.keys()].sort((a, b) => (a === 'error' ? 1 : b === 'error' ? -1 : Number(a) - Number(b)))) {
+    statusCounts[key] = counts.get(key) as number;
+  }
+  const times = responded.map((s) => s.timeMs).sort((a, b) => a - b);
+  const p95 = percentile(times, 95);
+  return {
+    total, succeeded, failed, errorRate, statusCounts,
+    minMs: times.length ? times[0] : null,
+    maxMs: times.length ? times[times.length - 1] : null,
+    avgMs: times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null,
+    p50Ms: percentile(times, 50),
+    p95Ms: p95,
+    p99Ms: percentile(times, 99),
+    verdict: loadTestVerdict(total, failed, errorRate, p95),
+  };
+}
+
+/** Plain-text load-test report (MCP tool output; the sidebar renders the summary itself). */
+export function formatLoadTestSummary(
+  summary: LoadTestSummary, opts: { requestName?: string; count: number; concurrency: number; capped?: string[] },
+): string {
+  const ms = (v: number | null): string => (v === null ? '—' : `${v} ms`);
+  const lines = [
+    `Load test${opts.requestName ? ` — ${opts.requestName}` : ''}: ${opts.count} request(s), ${opts.concurrency} at a time.`,
+    ...(opts.capped || []).map((note) => `Note: ${note}`),
+    `Succeeded: ${summary.succeeded} · Failed: ${summary.failed} · Error rate: ${summary.errorRate}%`,
+    `Status codes: ${Object.entries(summary.statusCounts).map(([k, v]) => `${k} × ${v}`).join(', ') || 'none'}`,
+    `Response time (requests that got a response): min ${ms(summary.minMs)} · average ${ms(summary.avgMs)} · p50 ${ms(summary.p50Ms)} · p95 ${ms(summary.p95Ms)} · p99 ${ms(summary.p99Ms)} · max ${ms(summary.maxMs)}`,
+    `Verdict: ${summary.verdict}`,
+  ];
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.7: security header check. Reads the headers of one normal
+// response — the last send, or one fresh send — and reports in plain
+// words what protection is present, missing or weak, and what to add.
+// It never sends attack traffic, probes, or payloads of any kind; it
+// only reads. Cookie VALUES are never included in the report, only the
+// cookie name and which flags are missing. Header values that are shown
+// (e.g. a leaking Server version) are truncated and must be escaped by
+// whatever displays them.
+// ---------------------------------------------------------------------------
+
+export type SecurityFindingStatus = 'ok' | 'missing' | 'weak' | 'info';
+
+export interface SecurityFinding {
+  header: string;
+  status: SecurityFindingStatus;
+  title: string;
+  /** Why it matters, in plain words. */
+  detail: string;
+  /** What to add or change. Empty when nothing needs doing. */
+  fix: string;
+}
+
+export interface SecurityHeaderReport {
+  findings: SecurityFinding[];
+  /** Of the core protections checked, how many are properly present. */
+  present: number;
+  checked: number;
+  verdict: string;
+}
+
+function headerValues(headers: HeaderPair[], name: string): string[] {
+  return headers.filter((h) => h.key.toLowerCase() === name).map((h) => h.value);
+}
+
+function shortValue(value: string): string {
+  const v = value.trim();
+  return v.length > 80 ? `${v.slice(0, 80)}…` : v;
+}
+
+/** Analyse a response's headers for the standard browser protections. */
+export function analyseSecurityHeaders(headers: HeaderPair[], url?: string): SecurityHeaderReport {
+  const findings: SecurityFinding[] = [];
+  const isHttps = typeof url === 'string' && /^https:/i.test(url);
+  const first = (name: string): string | undefined => headerValues(headers, name)[0];
+  let present = 0;
+  let checked = 0;
+  const core = (ok: boolean): void => { checked += 1; if (ok) { present += 1; } };
+
+  // Strict-Transport-Security (HSTS): browsers must use HTTPS for this host.
+  const hsts = first('strict-transport-security');
+  if (hsts === undefined) {
+    core(false);
+    findings.push({
+      header: 'Strict-Transport-Security', status: 'missing',
+      title: 'HSTS is missing',
+      detail: isHttps
+        ? 'Without HSTS, a browser can be tricked into loading this site over plain HTTP first, where traffic can be read or changed in transit.'
+        : 'HSTS only works over HTTPS. Once this API is served over HTTPS, add it so browsers refuse plain HTTP for the host.',
+      fix: 'Add: Strict-Transport-Security: max-age=31536000; includeSubDomains',
+    });
+  } else {
+    const maxAge = /max-age\s*=\s*(\d+)/i.exec(hsts);
+    const seconds = maxAge ? Number(maxAge[1]) : 0;
+    if (seconds < 15552000) {
+      core(false);
+      findings.push({
+        header: 'Strict-Transport-Security', status: 'weak',
+        title: 'HSTS is present but short-lived',
+        detail: `max-age is ${seconds} seconds (under 180 days), so the HTTPS-only rule expires quickly and the downgrade window opens again.`,
+        fix: 'Raise it to at least max-age=31536000 (one year), with includeSubDomains.',
+      });
+    } else {
+      core(true);
+      findings.push({
+        header: 'Strict-Transport-Security', status: 'ok',
+        title: 'HSTS is set',
+        detail: 'Browsers will only talk to this host over HTTPS.',
+        fix: '',
+      });
+    }
+  }
+
+  // Content-Security-Policy: which sources scripts/styles/etc. may load from.
+  const csp = first('content-security-policy');
+  if (csp === undefined) {
+    core(false);
+    findings.push({
+      header: 'Content-Security-Policy', status: 'missing',
+      title: 'Content-Security-Policy is missing',
+      detail: 'Without a CSP, if any page from this origin ever reflects user input, injected scripts run with full access to the page. A CSP is the safety net that limits where scripts may come from.',
+      fix: "Start strict and loosen only what breaks, e.g. Content-Security-Policy: default-src 'self'",
+    });
+  } else if (/'unsafe-inline'|'unsafe-eval'/i.test(csp)) {
+    core(false);
+    findings.push({
+      header: 'Content-Security-Policy', status: 'weak',
+      title: "CSP allows 'unsafe-inline' or 'unsafe-eval'",
+      detail: 'Those two keywords switch off much of the protection a CSP gives against injected scripts — inline script blocks and eval() are allowed again.',
+      fix: 'Move inline scripts into files and drop \'unsafe-inline\'/\'unsafe-eval\' from script-src (a nonce or hash works for the few inline blocks you truly need).',
+    });
+  } else {
+    core(true);
+    findings.push({
+      header: 'Content-Security-Policy', status: 'ok',
+      title: 'Content-Security-Policy is set',
+      detail: 'Script and resource sources are restricted by policy.',
+      fix: '',
+    });
+  }
+
+  // X-Content-Type-Options: nosniff — browsers must trust the declared type.
+  const xcto = first('x-content-type-options');
+  if (xcto === undefined || xcto.trim().toLowerCase() !== 'nosniff') {
+    core(false);
+    findings.push({
+      header: 'X-Content-Type-Options', status: xcto === undefined ? 'missing' : 'weak',
+      title: xcto === undefined ? 'X-Content-Type-Options is missing' : 'X-Content-Type-Options is not "nosniff"',
+      detail: 'Without nosniff, a browser may guess a response is HTML or script even when the server said otherwise — an uploaded file can then run as a page.',
+      fix: 'Add: X-Content-Type-Options: nosniff',
+    });
+  } else {
+    core(true);
+    findings.push({
+      header: 'X-Content-Type-Options', status: 'ok',
+      title: 'X-Content-Type-Options: nosniff is set',
+      detail: 'Browsers will trust the declared content type instead of guessing.',
+      fix: '',
+    });
+  }
+
+  // Clickjacking: X-Frame-Options, or CSP frame-ancestors.
+  const xfo = first('x-frame-options');
+  const frameAncestors = csp !== undefined && /frame-ancestors/i.test(csp);
+  if (frameAncestors || (xfo !== undefined && /^(deny|sameorigin)$/i.test(xfo.trim()))) {
+    core(true);
+    findings.push({
+      header: 'X-Frame-Options', status: 'ok',
+      title: 'Clickjacking protection is set',
+      detail: frameAncestors
+        ? 'The CSP frame-ancestors directive controls who may embed this in a frame.'
+        : `X-Frame-Options: ${shortValue(xfo as string)} stops other sites framing this page.`,
+      fix: '',
+    });
+  } else {
+    core(false);
+    findings.push({
+      header: 'X-Frame-Options', status: xfo === undefined ? 'missing' : 'weak',
+      title: xfo === undefined ? 'No clickjacking protection' : 'X-Frame-Options value is not DENY or SAMEORIGIN',
+      detail: 'Without it, another site can embed this page in an invisible frame and trick a signed-in user into clicking things (clickjacking).',
+      fix: 'Add X-Frame-Options: DENY (or SAMEORIGIN), or a CSP frame-ancestors directive.',
+    });
+  }
+
+  // Referrer-Policy: how much of the URL leaks to other sites.
+  const referrer = first('referrer-policy');
+  if (referrer === undefined) {
+    core(false);
+    findings.push({
+      header: 'Referrer-Policy', status: 'missing',
+      title: 'Referrer-Policy is missing',
+      detail: 'By default the browser may send the full page URL to other sites when a link is followed — URLs sometimes carry ids or tokens that should stay private.',
+      fix: 'Add: Referrer-Policy: strict-origin-when-cross-origin (or no-referrer for an API).',
+    });
+  } else if (/unsafe-url/i.test(referrer)) {
+    core(false);
+    findings.push({
+      header: 'Referrer-Policy', status: 'weak',
+      title: 'Referrer-Policy is unsafe-url',
+      detail: 'unsafe-url sends the full URL, including path and query, to every site linked from here — the leakiest possible setting.',
+      fix: 'Change it to strict-origin-when-cross-origin or no-referrer.',
+    });
+  } else {
+    core(true);
+    findings.push({
+      header: 'Referrer-Policy', status: 'ok',
+      title: 'Referrer-Policy is set',
+      detail: `Referrer-Policy: ${shortValue(referrer)} limits what URL information leaves this origin.`,
+      fix: '',
+    });
+  }
+
+  // Permissions-Policy: browser features (camera, mic, geolocation…).
+  const permissions = first('permissions-policy');
+  if (permissions === undefined) {
+    findings.push({
+      header: 'Permissions-Policy', status: 'info',
+      title: 'Permissions-Policy is not set (optional)',
+      detail: 'Without it, pages from this origin may ask for camera, microphone or location. For a pure API this rarely matters; for anything serving pages it is worth locking down.',
+      fix: 'Optionally add: Permissions-Policy: camera=(), microphone=(), geolocation=()',
+    });
+  } else {
+    findings.push({
+      header: 'Permissions-Policy', status: 'ok',
+      title: 'Permissions-Policy is set',
+      detail: 'Browser feature access is restricted by policy.',
+      fix: '',
+    });
+  }
+
+  // Cookies: Secure / HttpOnly / SameSite flags. Names only, never values.
+  for (const cookie of headerValues(headers, 'set-cookie')) {
+    const name = (cookie.split('=')[0] || '').trim() || '(unnamed)';
+    const attrs = cookie.toLowerCase();
+    const missing: string[] = [];
+    if (!/;\s*secure\b/.test(attrs)) { missing.push('Secure (cookie can travel over plain HTTP)'); }
+    if (!/;\s*httponly\b/.test(attrs)) { missing.push('HttpOnly (page scripts can read the cookie)'); }
+    if (!/;\s*samesite\s*=/.test(attrs)) { missing.push('SameSite (cookie is sent on cross-site requests, which helps CSRF attacks)'); }
+    if (missing.length === 0) {
+      findings.push({
+        header: 'Set-Cookie', status: 'ok',
+        title: `Cookie "${name}" has Secure, HttpOnly and SameSite`,
+        detail: 'This cookie is protected on all three flags.',
+        fix: '',
+      });
+    } else {
+      findings.push({
+        header: 'Set-Cookie', status: 'weak',
+        title: `Cookie "${name}" is missing ${missing.length} protection flag(s)`,
+        detail: `Missing: ${missing.join('; ')}.`,
+        fix: `Set the cookie with: ${name}=…; Secure; HttpOnly; SameSite=Lax (use SameSite=Strict for session cookies that never need cross-site sending).`,
+      });
+    }
+  }
+
+  // Version leaks: Server / X-Powered-By / X-AspNet-Version etc.
+  const server = first('server');
+  if (server !== undefined) {
+    if (/\d+\.\d+/.test(server)) {
+      findings.push({
+        header: 'Server', status: 'weak',
+        title: 'Server header leaks its version',
+        detail: `Server: ${shortValue(server)} tells an attacker exactly which software and version to look up known holes for.`,
+        fix: 'Remove the version (or the whole Server header) in the server/proxy config.',
+      });
+    } else {
+      findings.push({
+        header: 'Server', status: 'info',
+        title: 'Server header is present without a version',
+        detail: `Server: ${shortValue(server)} — no version number, so the leak is minor.`,
+        fix: 'Optionally remove the Server header entirely.',
+      });
+    }
+  }
+  for (const leakName of ['x-powered-by', 'x-aspnet-version', 'x-aspnetmvc-version', 'x-generator']) {
+    const value = first(leakName);
+    if (value !== undefined) {
+      findings.push({
+        header: leakName, status: 'weak',
+        title: `${leakName} header leaks the stack`,
+        detail: `${leakName}: ${shortValue(value)} advertises the framework behind the API, which helps an attacker pick known exploits.`,
+        fix: `Remove the ${leakName} header in the framework/server config.`,
+      });
+    }
+  }
+
+  const missingCore = checked - present;
+  const verdict = missingCore === 0
+    ? `All ${checked} core protections are in place. Check the cookie and version-leak notes below for the smaller things.`
+    : present === 0
+      ? `None of the ${checked} core protections are set. Start with HSTS, nosniff and clickjacking protection — they are one line each in most servers.`
+      : `${present} of ${checked} core protections are in place; ${missingCore} still missing or weak. Each one below says what to add.`;
+  return { findings, present, checked, verdict };
+}
+
+/** Plain-text security-header report. */
+export function formatSecurityHeaderReport(report: SecurityHeaderReport): string {
+  const mark = (s: SecurityFindingStatus): string =>
+    s === 'ok' ? '✓' : s === 'missing' ? '✗' : s === 'weak' ? '⚠' : 'ℹ';
+  const lines = [`Security headers: ${report.present}/${report.checked} core protections in place.`, report.verdict, ''];
+  for (const f of report.findings) {
+    lines.push(`${mark(f.status)} ${f.title}`);
+    lines.push(`  ${f.detail}`);
+    if (f.fix) { lines.push(`  Fix: ${f.fix}`); }
+  }
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.7: HAR import. A .har file is the JSON a browser's DevTools
+// exports ("Save all as HAR"): log.entries[], each with the request that
+// was really sent — including real Authorization and Cookie headers.
+// Those secrets must never land in plain local state: a Bearer/Basic
+// Authorization becomes the request's auth with the secret returned
+// SEPARATELY for the host to put in the OS keychain (the same pattern
+// as cURL import), and every other secret-looking header or query value
+// is dropped/emptied and reported so the user can re-enter it. The
+// stored collection therefore contains no secret at all. Non-HTTP
+// entries (data:, blob:, extension URLs) and methods ApiDiya cannot
+// send are skipped and counted; at most 200 entries are imported.
+// ---------------------------------------------------------------------------
+
+export const MAX_HAR_ENTRIES = 200;
+
+export interface HarImportResult {
+  collection: ApiCollection;
+  /** Auth secrets to store in the keychain, by the new request id. Never stored on the requests. */
+  secrets: Array<{ requestId: string; authValue: string }>;
+  imported: number;
+  skipped: number;
+  totalEntries: number;
+  capped: boolean;
+  /** Plain-words notes about every secret that was masked or moved to the keychain. */
+  masked: string[];
+}
+
+const HAR_DROP_HEADERS = new Set([
+  'host', 'content-length', 'connection', 'accept-encoding', 'keep-alive',
+  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+]);
+
+function harHeaderPairs(raw: unknown): HeaderPair[] {
+  if (!Array.isArray(raw)) { return []; }
+  const out: HeaderPair[] = [];
+  for (const h of raw as Array<Record<string, unknown>>) {
+    const name = String(h?.name || '').trim();
+    if (!name || name.startsWith(':')) { continue; } // HTTP/2 pseudo-headers
+    out.push({ key: name, value: String(h?.value ?? '') });
+  }
+  return out;
+}
+
+/** Parse a HAR document into one collection. Throws a readable Error on bad input. */
+export function parseHarImport(text: string): HarImportResult {
+  let json: unknown;
+  try { json = JSON.parse(text); } catch { throw new Error('That text is not valid JSON. Paste the full contents of a .har file.'); }
+  const log = (json as Record<string, unknown> | null)?.log as Record<string, unknown> | undefined;
+  const entries = log?.entries;
+  if (!Array.isArray(entries)) {
+    throw new Error('That does not look like a HAR file — no log.entries list. In DevTools, right-click a request and choose "Save all as HAR with content", then paste that file here.');
+  }
+  const collectionId = newId('col');
+  const requests: ApiRequest[] = [];
+  const secrets: Array<{ requestId: string; authValue: string }> = [];
+  const masked: string[] = [];
+  let skipped = 0;
+  let firstHost = '';
+  for (const rawEntry of entries as Array<Record<string, unknown>>) {
+    if (requests.length >= MAX_HAR_ENTRIES) { break; }
+    const req = (rawEntry?.request || {}) as Record<string, unknown>;
+    const methodRaw = String(req.method || '').toUpperCase();
+    const urlRaw = String(req.url || '');
+    if (!/^https?:\/\//i.test(urlRaw)) { skipped += 1; continue; }
+    if (!(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const).includes(methodRaw as HttpMethod)) { skipped += 1; continue; }
+    let parsedUrl: URL;
+    try { parsedUrl = new URL(urlRaw); } catch { skipped += 1; continue; }
+    if (!firstHost) { firstHost = parsedUrl.host; }
+
+    // Query params: from the HAR list when present, else the URL itself.
+    // Secret-looking values are emptied and reported, never stored.
+    const queryPairs: HeaderPair[] = [];
+    const harQuery = Array.isArray(req.queryString) ? harHeaderPairs(req.queryString) : [];
+    const rawQuery = harQuery.length > 0
+      ? harQuery
+      : [...parsedUrl.searchParams.entries()].map(([key, value]) => ({ key, value }));
+    for (const pair of rawQuery) {
+      if (pair.value && isSecretVariableName(pair.key)) {
+        masked.push(`Query parameter "${pair.key}" on ${methodRaw} ${parsedUrl.pathname} had its value removed — re-enter it before sending.`);
+        queryPairs.push({ key: pair.key, value: '' });
+      } else {
+        queryPairs.push(pair);
+      }
+    }
+    // URL userinfo (https://user:password@host) is a secret too.
+    if (parsedUrl.username || parsedUrl.password) {
+      masked.push(`The URL for ${methodRaw} ${parsedUrl.pathname} contained a username/password — removed; use the Auth setting instead.`);
+      parsedUrl.username = '';
+      parsedUrl.password = '';
+    }
+    const cleanUrl = `${parsedUrl.origin}${parsedUrl.pathname}`;
+
+    // Headers: drop hop-by-hop noise; move Authorization to auth +
+    // keychain; drop every other secret-looking header and report it.
+    let authType: ApiRequest['authType'] = 'none';
+    let authValue = '';
+    const keptHeaders: HeaderPair[] = [];
+    for (const header of harHeaderPairs(req.headers)) {
+      const lower = header.key.toLowerCase();
+      if (HAR_DROP_HEADERS.has(lower)) { continue; }
+      if (lower === 'authorization') {
+        const bearer = /^Bearer\s+(.+)$/i.exec(header.value.trim());
+        const basic = /^Basic\s+(.+)$/i.exec(header.value.trim());
+        if (bearer) {
+          authType = 'bearer';
+          authValue = bearer[1].trim();
+          masked.push(`Bearer token on ${methodRaw} ${parsedUrl.pathname} was moved to the OS keychain (Auth setting), not stored in the request.`);
+        } else if (basic) {
+          authType = 'basic';
+          try { authValue = Buffer.from(basic[1].trim(), 'base64').toString('utf8'); } catch { authValue = ''; }
+          masked.push(`Basic credentials on ${methodRaw} ${parsedUrl.pathname} were moved to the OS keychain (Auth setting), not stored in the request.`);
+        } else {
+          masked.push(`Authorization header on ${methodRaw} ${parsedUrl.pathname} was removed — re-add it under Auth if the request needs it.`);
+        }
+        continue;
+      }
+      if (isSecretVariableName(header.key) || SECRET_HEADER_NAMES.has(lower)) {
+        masked.push(`Header "${header.key}" on ${methodRaw} ${parsedUrl.pathname} was removed because it looks secret — re-add it if the request needs it.`);
+        continue;
+      }
+      keptHeaders.push(header);
+    }
+
+    // Body: postData.text, or form params joined as urlencoded.
+    const postData = (req.postData || {}) as Record<string, unknown>;
+    let body = typeof postData.text === 'string' ? postData.text : '';
+    if (!body && Array.isArray(postData.params)) {
+      body = (postData.params as Array<Record<string, unknown>>)
+        .filter((p) => p?.name)
+        .map((p) => `${encodeURIComponent(String(p.name))}=${encodeURIComponent(String(p.value ?? ''))}`)
+        .join('&');
+    }
+    const mimeType = typeof postData.mimeType === 'string' ? postData.mimeType.split(';')[0].trim() : '';
+    if (body && mimeType && !keptHeaders.some((h) => h.key.toLowerCase() === 'content-type')) {
+      keptHeaders.push({ key: 'Content-Type', value: mimeType });
+    }
+
+    const namePath = parsedUrl.pathname.length > 70 ? `${parsedUrl.pathname.slice(0, 70)}…` : parsedUrl.pathname;
+    const request: ApiRequest = {
+      id: newId('req'), name: `${methodRaw} ${namePath}`,
+      method: methodRaw as HttpMethod, url: cleanUrl,
+      headersText: keptHeaders.map((h) => `${h.key}: ${h.value}`).join('\n'),
+      queryText: queryPairs.map((p) => `${p.key}=${p.value}`).join('\n'),
+      authType, authValue: '', authKeyName: 'X-API-Key',
+      body, collectionId,
+    };
+    if (authValue) { secrets.push({ requestId: request.id, authValue }); }
+    requests.push(request);
+  }
+  const capped = entries.length > MAX_HAR_ENTRIES && requests.length >= MAX_HAR_ENTRIES;
+  if (requests.length === 0) {
+    throw new Error(`No importable HTTP requests in that HAR file (${entries.length} entries, all skipped — non-HTTP URLs or unsupported methods).`);
+  }
+  return {
+    collection: {
+      id: collectionId,
+      name: firstHost ? `HAR import (${firstHost})` : 'HAR import',
+      requests,
+    },
+    secrets,
+    imported: requests.length,
+    skipped,
+    totalEntries: entries.length,
+    capped,
+    masked,
+  };
 }

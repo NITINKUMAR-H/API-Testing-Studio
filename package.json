@@ -52,7 +52,7 @@
       ]
     }
   },
-  "description": "API testing workspace for VS Code and Antigravity — collections, environments, test suites, mocks, code snippets, WebSocket + SSE, local AI test generation with Ollama, AI mock responses from OpenAPI schemas, breaking-change detection, plain-words failure explanations, smart assertions, regression tests, test-report and OpenAPI export, GraphQL, response chaining, response-time trends, response diffs, scheduled test runs (monitors), OAuth2 login with PKCE, AI-generated test data, multipart file uploads, HTML collection-run reports, environment import/export with secrets excluded, suite response-time SLA, and a local MCP server with 18 tools. Everything stays on your device.",
+  "description": "API testing workspace for VS Code and Antigravity — collections, environments, test suites, mocks, code snippets, WebSocket + SSE, local AI test generation with Ollama, AI mock responses from OpenAPI schemas, breaking-change detection, plain-words failure explanations, smart assertions, regression tests, test-report and OpenAPI export, GraphQL, response chaining, response-time trends, response diffs, scheduled test runs (monitors), OAuth2 login with PKCE, AI-generated test data, multipart file uploads, HTML collection-run reports, environment import/export with secrets excluded, suite response-time SLA, load testing with p50/p95/p99 timings, a plain-words security header check, dynamic variables, HAR import with secrets masked, and a local MCP server with 19 tools. Everything stays on your device.",
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
@@ -71,7 +71,7 @@
     "compile": "tsc -p ./",
     "package": "vsce package"
   },
-  "version": "0.3.6",
+  "version": "0.3.7",
   "keywords": [
     "api",
     "rest",
@@ -107,7 +107,12 @@
     "multipart",
     "test-data",
     "html-report",
-    "sla"
+    "sla",
+    "load-test",
+    "performance",
+    "security-headers",
+    "har",
+    "dynamic-variables"
   ],
   "icon": "media/icon.png"
 }

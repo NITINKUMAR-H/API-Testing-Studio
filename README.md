@@ -6,11 +6,11 @@
 **A Postman-style testing workspace for VS Code and Antigravity — send requests, save collections, run test suites, and mock APIs locally, with no cloud and no account.**
 
 [![Open VSX](https://img.shields.io/badge/Open_VSX-apidiya.api--testing--studio-0d9488?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
-[![Version](https://img.shields.io/badge/Version-v0.3.6-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
+[![Version](https://img.shields.io/badge/Version-v0.3.7-8b5cf6?style=for-the-badge)](https://github.com/1nc24cs146-cmyk/API-Testing-Studio)
 [![Downloads](https://img.shields.io/badge/Downloads-2300%2B-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
-**Published: 27 December 2026 (version 0.3.6, Open VSX) · MIT License © 2026 NitinKumar Hiremath**
+**Version 0.3.7 · Open VSX: `apidiya.api-testing-studio` · MIT License © 2026 NitinKumar Hiremath**
 
 [⬇️ Install](#-install-in-vs-code-or-antigravity) •
 [✨ What it does](#-what-it-does) •
@@ -26,7 +26,7 @@
 | | |
 |---|---|
 | **Extension** | `nitinkumarhiremath.api-testing-studio` (this build) — live on Open VSX as `apidiya.api-testing-studio` |
-| **Version** | 0.3.6 |
+| **Version** | 0.3.7 |
 | **Downloads** | 2,300+ on Open VSX (27 Dec 2026) |
 | **Editors** | VS Code and Antigravity — the same VSIX installs in either |
 | **Storage** | Local only. No account, no cloud database, no telemetry, no analytics |
@@ -40,14 +40,23 @@ Original code, built from the PDF spec in the project brief (milestone 1 only). 
 
 1. Open VS Code or Antigravity.
 2. Open Extensions, then `...` (more actions) → **Install from VSIX…**
-3. Choose `apidiya-vscode-0.3.6.vsix / apidiya-antigravity-0.3.6.vsix` from this folder.
+3. Choose `apidiya-vscode-0.3.7.vsix / apidiya-antigravity-0.3.7.vsix` from this folder.
 4. Click the ApiDiya icon in the activity bar, or run the command **ApiDiya: Open** from the Command Palette.
 
 To publish it later, use this same VSIX for both stores: the VS Code Marketplace for VS Code users, and Open VSX for Antigravity users (Antigravity installs from Open VSX, not the VS Code Marketplace).
 
 ## ✨ What it does
 
-### What's new in v0.3.6: HTML run reports, environment import/export, suite response-time SLA
+### What's new in v0.3.7: load testing, security header check, dynamic variables, HAR import
+
+- **Load test:** the **Load test** section sends the request in the builder many times — you choose how many requests and how many at once — and reports succeeded/failed counts, error rate, a status-code breakdown, min/average/p50/p95/p99/max response times and a plain-words verdict ("Fast and stable", "Struggling — 18% failed", …), with progress while it runs. Hard safety caps: **200 requests total, 20 at once**; bigger numbers are capped and the result says so. Every send behaves exactly like a manual Send — auth from the keychain, environments, captured variables, dynamic variables — and nothing from a load test is stored in history or response-time trends. Only load-test APIs you own or are allowed to test.
+- **Security header check:** **Check security headers** (next to the response) reads the last response's headers — or **Send fresh & check** sends the request once, normally — and reports in plain words: HSTS, Content-Security-Policy (including the `'unsafe-inline'`/`'unsafe-eval'` weakening), `X-Content-Type-Options: nosniff`, clickjacking protection (`X-Frame-Options` or CSP `frame-ancestors`), `Referrer-Policy`, `Permissions-Policy`, each cookie's Secure/HttpOnly/SameSite flags (cookie names only, never values), and `Server`/`X-Powered-By` version leaks. Every finding says what is missing, why it matters, and the exact header to add. It only reads headers from one normal response — it never sends probes, payloads or attack traffic.
+- **Dynamic variables:** `{{$timestamp}}` (unix seconds), `{{$isoTimestamp}}`, `{{$guid}}` (UUID v4), `{{$randomInt}}` (0–1000) and `{{$randomEmail}}` work anywhere `{{variables}}` work — URL, headers, query params, body, GraphQL query/variables, multipart text parts — with a fresh value for each occurrence on every send, Postman-style. An unknown `{{$...}}` token is left exactly as typed.
+- **HAR import:** in **Import / Export**, paste a browser DevTools HAR export ("Save all as HAR with content") and it becomes a new collection — method, URL, headers, query params and body per entry, at most 200 requests, non-HTTP entries skipped and counted. A HAR file contains your real tokens and cookies, so Bearer/Basic auth is moved to your **OS keychain** and every other secret-looking header or query value is removed and listed for you to re-enter. No secret is stored in the imported collection.
+- **MCP — 19 tools:** one new tool, `apidiya_load_test` (a requestId, optional count/concurrency; caps applied and reported; returns the counts, percentiles and verdict as text). Tool results never include secrets.
+- **Honest limits:** a load test from one laptop measures your machine and network too, not just the server — treat the percentiles as a smoke signal, not a capacity proof, and the caps (200/20) are deliberately small. The security check reads one response's headers; it is a checklist, not a penetration test, and a header present here can still be wrong on other routes. HAR import keeps the requests, not the responses, and anything secret-looking must be re-entered by hand.
+
+### HTML run reports, environment import/export, suite response-time SLA (v0.3.6)
 
 - **Shareable HTML collection-run report:** every recent test run gets an **Export HTML report** button next to the Markdown **Export report** — it saves one self-contained `.html` file through the editor's save dialog: run name and date, pass/fail summary, per-request method/URL, HTTP status, response time, assertion results, breaking-change counts, and summary cards (requests, assertions passed/failed, average and slowest response, SLA violations highlighted). Inline CSS only: no scripts, no external resources, so the file opens anywhere and is safe to attach to a submission or send to a teammate. All request-derived text is HTML-escaped, and it contains no secrets — auth values and secret-named headers are never included, same as the Markdown report (which now also lists response times, method/URL and SLA violations).
 - **Environment import/export, secrets excluded:** in the **Environment** section, **Export environments (secrets redacted)** copies all environments as JSON (`type: apidiya-environments`). Any variable whose key looks like a secret (`token`, `secret`, `password`, `api_key`, `auth`, `credential`, …) is exported with an empty value and its key listed in `redactedKeys`. **Import environments** merges a pasted export by name — same name updates that environment in place (keeping it active if it was), a new name is added — and the summary names the redacted keys whose values must be re-entered locally. Secret-looking values inside an imported file are never stored. Real secrets stay where they belong: the request Auth field, in your OS keychain, local only.
@@ -166,7 +175,7 @@ npm run compile
 npx vsce package
 ```
 
-The packaged file is `apidiya-vscode-0.3.6.vsix / apidiya-antigravity-0.3.6.vsix`.
+The packaged file is `apidiya-vscode-0.3.7.vsix / apidiya-antigravity-0.3.7.vsix`.
 
 ---
 

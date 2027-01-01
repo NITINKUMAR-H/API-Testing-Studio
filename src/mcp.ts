@@ -1,4 +1,4 @@
-// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.6.
+// Pure MCP (Model Context Protocol) JSON-RPC dispatch for ApiDiya v0.3.7.
 // This file intentionally has NO vscode import, so it can be unit-tested
 // with plain Node. The extension host (extension.ts) supplies the context:
 // live collections from local state, request execution via sendHttp, and
@@ -10,8 +10,8 @@
 // The 10 tools from the PDF spec are here (with the apidiya_ prefix), plus
 // the 2 earlier extras (list requests, send one-off request), the v0.3.2
 // breaking-change check, the v0.3.3 report + OpenAPI exports, the v0.3.4
-// GraphQL send, the v0.3.5 test-data generator, and the v0.3.6 HTML
-// report export: 18 in total.
+// GraphQL send, the v0.3.5 test-data generator, the v0.3.6 HTML report
+// export, and the v0.3.7 load test: 19 in total.
 // Tool results never include secrets: auth tokens/keys are never returned,
 // and generated docs describe auth by type only.
 
@@ -74,6 +74,7 @@ export interface McpContext {
   exportReportHtml(runId?: string): { text: string } | { error: string };
   exportOpenApi(collectionId: string): { text: string } | { error: string };
   generateTestData(schemaText?: string, requestId?: string): Promise<{ text: string } | { error: string }>;
+  loadTest(requestId: string, count?: number, concurrency?: number): Promise<{ text: string } | { error: string }>;
 }
 
 const TOOLS = [
@@ -199,6 +200,17 @@ const TOOLS = [
       properties: {
         schema: { type: 'string' }, requestId: { type: 'string' },
       },
+    },
+  },
+  {
+    name: 'apidiya_load_test',
+    description: 'Load-test a saved request by requestId: sends it count times (default 20, hard cap 200) with concurrency requests at once (default 5, hard cap 20) and returns succeeded/failed counts, error rate, status-code breakdown, min/average/p50/p95/p99/max response times and a plain-words verdict. Values over the caps are capped and the result says so. This really sends the requests, so only load-test APIs you own or are allowed to test.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requestId: { type: 'string' }, count: { type: 'number' }, concurrency: { type: 'number' },
+      },
+      required: ['requestId'],
     },
   },
 ];
@@ -371,6 +383,17 @@ export async function handleMcpMessage(
             args.schema !== undefined ? String(args.schema) : undefined,
             args.requestId !== undefined ? String(args.requestId) : undefined,
           );
+          if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
+          return respond(textResult(r.text));
+        }
+        if (name === 'apidiya_load_test') {
+          const requestId = String(args.requestId || '');
+          if (!requestId) { return fail(-32602, 'requestId is required'); }
+          const num = (v: unknown): number | undefined => {
+            const n = Number(v);
+            return v === undefined || v === null || v === '' || !Number.isFinite(n) ? undefined : n;
+          };
+          const r = await ctx.loadTest(requestId, num(args.count), num(args.concurrency));
           if ('error' in r) { return respond(textResult(`Error: ${r.error}`, true)); }
           return respond(textResult(r.text));
         }

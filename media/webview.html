@@ -19,8 +19,8 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 </style>
 </head>
 <body>
-<h2>ApiDiya <span class="small">v0.3.6</span></h2>
-<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.6: shareable HTML collection-run reports (pass/fail, response times, SLA breaches) saved as one file, environment import/export with secret-looking variables always redacted, and a suite response-time SLA that fails any request slower than your limit. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
+<h2>ApiDiya <span class="small">v0.3.7</span></h2>
+<p class="small">Send requests, save collections, switch environments. Secrets are never shown in full in History. New in v0.3.7: load testing (send one request up to 200 times, up to 20 at once, with p50/p95/p99 timings and a plain-words verdict), a security header check that reads one normal response and reports missing HSTS/CSP/nosniff/clickjacking/referrer protections, cookie flags and version leaks in plain words, dynamic variables ({{$timestamp}}, {{$guid}}, {{$randomInt}}, {{$randomEmail}}) with a fresh value on every send, and HAR import from browser DevTools with real tokens and cookies masked or moved to your keychain. New in v0.3.6: shareable HTML collection-run reports (pass/fail, response times, SLA breaches) saved as one file, environment import/export with secret-looking variables always redacted, and a suite response-time SLA that fails any request slower than your limit. New in v0.3.5: scheduled test runs (monitors) that re-run a suite on a timer, OAuth2 login with authorization code + PKCE, AI-generated realistic test data from a JSON Schema, and multipart file-upload bodies. New in v0.3.4: GraphQL requests with schema introspection, chaining a value from one response into the next request, response-time trends per request, and comparing the last two responses. New in v0.3.3: failure explanations in plain words on every failed result, smart assertions from a whole sample response, regression tests saved from past failures, and export of test reports and OpenAPI docs. New in v0.3.2: breaking-change detection — after every run, a request with a saved JSON Schema is checked against the live response, and missing fields, type changes, and values outside the saved enum are reported plainly. New in v0.3.1: AI mock responses — generate a realistic mock body from an endpoint's OpenAPI schema with local Ollama. New in v0.3.0: data-driven suite runs from a CSV/JSON file, JSON Schema response validation, and import from cURL. New in v0.2.5: AI test generation with local Ollama, and the MCP server now has 12 tools. New in v0.2.3: code snippets (cURL / fetch / Python), WebSocket + SSE testing, and a local MCP server for AI agents.</p>
 <p class="small" id="dlCount">⬇ <span id="dlNumber">—</span> downloads on Antigravity</p>
 <p class="small"><b>Privacy:</b> everything ApiDiya stores stays on this device only — collections, environments, suites, test runs, mocks and history in local editor storage (never synced to a cloud), and saved auth tokens in your operating system's keychain. No account, no cloud, no telemetry. The only network traffic is the request you send, to the URL you typed.</p>
 
@@ -52,6 +52,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <select id="reqKind"><option value="rest">REST</option><option value="graphql">GraphQL</option></select>
 </div>
 <input id="url" placeholder="{{baseUrl}}/users">
+<p class="small">Variables: {{name}} from the environment or a captured value. Dynamic variables get a fresh value on every send, in the URL, headers, query and body: {{$timestamp}} (unix seconds), {{$isoTimestamp}}, {{$guid}}, {{$randomInt}} (0–1000), {{$randomEmail}}.</p>
 <label class="small">Auth</label>
 <div class="row">
 <select id="authType"><option value="none">None</option><option value="bearer">Bearer token</option><option value="apiKey">API key</option><option value="basic">Basic (user:password)</option><option value="oauth2">OAuth2 (authorization code + PKCE)</option></select>
@@ -117,6 +118,9 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <pre id="respBody"></pre>
 <pre id="respHeaders"></pre>
 <button id="copyResp" class="secondary">Copy response body</button>
+<button id="secHeadersBtn" class="secondary">Check security headers</button>
+<button id="secHeadersFreshBtn" class="secondary">Send fresh &amp; check</button>
+<div id="secHeadersResult"></div>
 <button id="compareResp" class="secondary">Compare with previous response</button>
 <div id="diffResult"></div>
 <div id="trendBox"></div>
@@ -124,6 +128,11 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div class="row"><input id="capPath" placeholder="JSON path, e.g. $.token"><input id="capName" placeholder="Variable name, e.g. token"></div>
 <button id="captureBtn" class="secondary">Capture as variable</button>
 <div id="captureResult" class="small"></div>
+
+<h3>Load test (the request above)</h3>
+<p class="small">Sends the request above many times and reports p50/p95/p99 response times, error rate and status codes, with a plain-words verdict. Hard caps: 200 requests total, 20 at once — bigger numbers are capped and the result says so. Only load-test APIs you own or are allowed to test. Nothing from a load test is stored in history.</p>
+<div class="row"><label class="small">Requests <input id="loadCount" type="number" min="1" max="200" value="20"></label><label class="small">At once <input id="loadConcurrency" type="number" min="1" max="20" value="5"></label><button id="runLoadTest">Run load test</button></div>
+<div id="loadTestResult"></div>
 
 <h3>History</h3>
 <button id="clearHist" class="secondary">Clear history</button>
@@ -203,6 +212,10 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <textarea id="curlText" placeholder="curl -X POST 'https://api.example.com/users' -H 'Content-Type: application/json' -d '{&quot;name&quot;: &quot;Alice&quot;}'" style="min-height:80px"></textarea>
 <div class="row"><select id="curlCol"></select><button id="importCurlBtn">Create request from cURL</button></div>
 <div id="curlResult" class="small"></div>
+<label class="small">Import from HAR — in browser DevTools, right-click a request and choose "Save all as HAR with content", then paste the file contents here. It becomes a new collection (at most 200 requests). A HAR file contains your real tokens and cookies: Bearer/Basic auth is moved to your OS keychain, and every other secret-looking header or query value is removed and listed for you to re-enter — no secret is stored in the collection.</label>
+<textarea id="harText" placeholder='{"log": {"entries": [ … ]}}' style="min-height:80px"></textarea>
+<button id="importHarBtn">Import HAR as collection</button>
+<div id="harResult" class="small"></div>
 
 <h3>Local mock server</h3>
 <p class="small">Serves only the mocks you add below, on your own machine. Start it, then point a request at http://localhost:PORT/your-path.</p>
@@ -236,7 +249,7 @@ pre{background:#020617;border:1px solid #334155;border-radius:6px;padding:8px;wh
 <div id="sseLog"></div>
 
 <h3>MCP server (for AI agents)</h3>
-<p class="small">Exposes your collections as 17 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, send a GraphQL query, get the last response, import OpenAPI, generate tests, generate test data, run suites, explain failures, generate docs, check breaking changes, and export test reports and OpenAPI docs. Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
+<p class="small">Exposes your collections as 19 MCP tools over Streamable HTTP on your own machine only (127.0.0.1) — list/create/save/send requests, send a GraphQL query, get the last response, import OpenAPI, generate tests, generate test data, run suites, explain failures, generate docs, check breaking changes, export test reports and OpenAPI docs, and load-test a saved request (capped at 200 requests, 20 at once). Start it, then point an MCP host at the URL below. Tool results never include secrets. Note: installing ApiDiya does not auto-connect it to LocalNest — LocalNest's MCP config must point at this URL, and this server must be running in the editor.</p>
 <div class="row"><input id="mcpPort" value="3102"><button id="startMcp">Start MCP server</button><button id="stopMcp" class="secondary">Stop</button></div>
 <div id="mcpStatus" class="small">MCP server stopped.</div>
 <label class="small">MCP host config (Streamable HTTP)</label>
@@ -521,6 +534,11 @@ $('validateSchema').onclick = () => { $('schemaResult').textContent = 'Validatin
 $('saveBaseline').onclick = () => { $('baselineResult').textContent = 'Inferring a baseline schema from the last response…'; vscode.postMessage({ type: 'saveBaseline', request: currentRequest(), result: lastResult }); };
 $('runDataDriven').onclick = () => { $('ddResult').textContent = 'Running…'; vscode.postMessage({ type: 'runDataDriven', suiteId: $('ddSuite').value, dataText: $('ddData').value }); };
 $('importCurlBtn').onclick = () => { if ($('curlText').value.trim()) { $('curlResult').textContent = 'Parsing cURL…'; vscode.postMessage({ type: 'importCurl', text: $('curlText').value, collectionId: $('curlCol').value }); } };
+// v0.3.7: load test, security header check, HAR import.
+$('runLoadTest').onclick = () => { $('loadTestResult').innerHTML = '<p class="small">Running load test…</p>'; vscode.postMessage({ type: 'runLoadTest', request: currentRequest(), count: Number($('loadCount').value), concurrency: Number($('loadConcurrency').value) }); };
+$('secHeadersBtn').onclick = () => { $('secHeadersResult').innerHTML = '<p class="small">Checking security headers…</p>'; vscode.postMessage({ type: 'checkSecurityHeaders', request: currentRequest(), headers: lastResult ? lastResult.headers : undefined, url: $('url').value }); };
+$('secHeadersFreshBtn').onclick = () => { $('secHeadersResult').innerHTML = '<p class="small">Sending once and checking its headers…</p>'; vscode.postMessage({ type: 'checkSecurityHeaders', request: currentRequest(), fresh: true }); };
+$('importHarBtn').onclick = () => { if ($('harText').value.trim()) { $('harResult').textContent = 'Importing HAR…'; vscode.postMessage({ type: 'importHar', text: $('harText').value }); } };
 // AI (local Ollama): generate tests, explain failures, create a request
 // from words. A proposed request is shown for review and is only loaded
 // into the builder when the user presses Use — it is never sent by itself.
@@ -801,6 +819,49 @@ window.addEventListener('message', (e) => {
   if (m.type === 'multipartFilePicked') {
     const p = currentParts[m.index];
     if (p) { p.filePath = m.filePath; p.fileName = m.fileName; renderParts(); }
+  }
+  // v0.3.7: load test progress + result, security header report, HAR
+  // import summary. Everything from the host that came from a server or
+  // a file is escaped before it touches innerHTML.
+  if (m.type === 'loadTestProgress') {
+    $('loadTestResult').innerHTML = '<p class="small">Running load test… ' + m.done + ' / ' + m.total + ' done.</p>';
+  }
+  if (m.type === 'loadTestResult') {
+    if (!m.ok) { $('loadTestResult').innerHTML = '<p class="bad">' + esc(m.error || 'Load test failed.') + '</p>'; }
+    else {
+      const sm = m.summary;
+      const ms = (v) => v == null ? '—' : v + ' ms';
+      $('loadTestResult').innerHTML =
+        '<p><b>Load test — ' + esc(m.requestName) + ': ' + m.count + ' request(s), ' + m.concurrency + ' at a time</b></p>' +
+        (m.capped && m.capped.length ? m.capped.map(n => '<p class="warn small">⚠ ' + esc(n) + '</p>').join('') : '') +
+        '<div class="small">Succeeded: ' + sm.succeeded + ' · Failed: ' + sm.failed + ' · Error rate: ' + sm.errorRate + '%</div>' +
+        '<div class="small">Status codes: ' + esc(Object.entries(sm.statusCounts).map(([k, v]) => k + ' × ' + v).join(', ') || 'none') + '</div>' +
+        '<div class="small">Response time: min ' + ms(sm.minMs) + ' · average ' + ms(sm.avgMs) + ' · p50 ' + ms(sm.p50Ms) + ' · p95 ' + ms(sm.p95Ms) + ' · p99 ' + ms(sm.p99Ms) + ' · max ' + ms(sm.maxMs) + '</div>' +
+        '<p class="' + (sm.errorRate === 0 ? 'ok' : sm.errorRate <= 25 ? 'warn' : 'bad') + '"><b>Verdict:</b> ' + esc(sm.verdict) + '</p>';
+    }
+  }
+  if (m.type === 'securityHeaderResult') {
+    if (!m.ok) { $('secHeadersResult').innerHTML = '<p class="bad">' + esc(m.error || 'Security header check failed.') + '</p>'; }
+    else {
+      const r = m.report;
+      const mark = (st) => st === 'ok' ? '<span class="ok">✓</span>' : st === 'missing' ? '<span class="bad">✗</span>' : st === 'weak' ? '<span class="warn">⚠</span>' : 'ℹ';
+      $('secHeadersResult').innerHTML =
+        '<p><b>Security headers (' + esc(m.source) + (m.status ? ', HTTP ' + m.status : '') + '): ' + r.present + '/' + r.checked + ' core protections in place</b></p>' +
+        '<p class="small">' + esc(r.verdict) + '</p>' +
+        r.findings.map(f => '<div class="small">' + mark(f.status) + ' <b>' + esc(f.title) + '</b><br>' + esc(f.detail) +
+          (f.fix ? '<br><i>Fix:</i> ' + esc(f.fix) : '') + '</div>').join('');
+    }
+  }
+  if (m.type === 'harImportResult') {
+    if (!m.ok) { $('harResult').textContent = 'Import failed: ' + m.error; }
+    else {
+      $('harResult').innerHTML = '✓ Imported ' + m.imported + ' request(s) into "' + esc(m.collectionName) + '"' +
+        (m.skipped ? ' (' + m.skipped + ' entr' + (m.skipped === 1 ? 'y' : 'ies') + ' skipped: non-HTTP or unsupported method)' : '') +
+        (m.capped ? '<br><span class="warn">⚠ Capped at 200 requests — the HAR file had ' + m.totalEntries + ' entries.</span>' : '') +
+        (m.maskedTotal ? '<br>Secrets handled (' + m.maskedTotal + '):<br>' + m.masked.map(n => '· ' + esc(n)).join('<br>') +
+          (m.maskedTotal > m.masked.length ? '<br>· …and ' + (m.maskedTotal - m.masked.length) + ' more like these.' : '') : '');
+      $('harText').value = '';
+    }
   }
 });
 vscode.postMessage({ type: 'ready' });
