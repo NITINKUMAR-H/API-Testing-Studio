@@ -10,6 +10,8 @@
 [![Downloads](https://img.shields.io/badge/Downloads-2300%2B-10b981?style=for-the-badge)](https://open-vsx.org/extension/apidiya/api-testing-studio)
 [![Privacy](https://img.shields.io/badge/Storage-Local_only-0f172a?style=for-the-badge)](#-privacy--stored-on-your-device-only)
 
+**Published: 27 December 2026 (version 0.3.6, Open VSX) · MIT License © 2026 NitinKumar Hiremath**
+
 [⬇️ Install](#-install-in-vs-code-or-antigravity) •
 [✨ What it does](#-what-it-does) •
 [🔒 Privacy](#-privacy--stored-on-your-device-only) •
